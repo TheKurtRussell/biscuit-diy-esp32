@@ -47,7 +47,7 @@ jobs:
           arduino-cli config add board_manager.additional_urls https://espressif.github.io/arduino-esp32/package_esp32_index.json
           arduino-cli core update-index
           arduino-cli core install esp32:esp32@3.2.0
-          arduino-cli lib install "NimBLE-Arduino@2.3.8" "U8g2@2.37.1"
+          arduino-cli lib install "NimBLE-Arduino@2.3.8" "U8g2@2.36.19"
       - name: Compile
         run: arduino-cli compile --fqbn esp32:esp32:esp32:PartitionScheme=min_spiffs --output-dir build BiscuitDIYESP32OLED
       - name: Collect web flasher files
