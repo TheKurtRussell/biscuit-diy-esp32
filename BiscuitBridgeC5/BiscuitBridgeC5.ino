@@ -14,6 +14,7 @@
 #include <Preferences.h>
 #include <NimBLEDevice.h>
 #include <atomic>
+#include <esp_system.h>
 #include "BridgeLink.h"
 
 struct Node;  // the Arduino builder lists functions before the struct appears
@@ -114,6 +115,33 @@ struct Node {
 static Node nodes[NODES];
 static Preferences prefs;
 
+// The last few pairing events, repeated in the log so they are never missed.
+static char notes[5][110];
+static std::atomic<uint32_t> noteCount{0};
+static void note(const char* fmt, ...) {
+  char* b = notes[noteCount % 5];
+  int k = snprintf(b, sizeof(notes[0]), "[%lu s] ", (unsigned long)(millis() / 1000));
+  va_list a;
+  va_start(a, fmt);
+  vsnprintf(b + k, sizeof(notes[0]) - k, fmt, a);
+  va_end(a);
+  ++noteCount;
+  Serial.println(b);
+}
+
+// Boards that failed while pairing wait a while, so others get their turn.
+struct Skip { uint64_t addr; uint32_t until; };
+static Skip skips[8];
+static uint8_t nextSkip = 0;
+static bool skipped(uint64_t a) {
+  for (const Skip& k : skips) if (k.addr == a && (int32_t)(k.until - millis()) > 0) return true;
+  return false;
+}
+static void skipFor(uint64_t a, uint32_t ms) {
+  for (Skip& k : skips) if (k.addr == a) { k.until = millis() + ms; return; }
+  skips[nextSkip++ % 8] = {a, (uint32_t)(millis() + ms)};
+}
+
 static void saveNodes() {
   for (int i = 0; i < NODES; ++i) {
     char k[4] = {'a', (char)('0' + i), 0};
@@ -145,7 +173,7 @@ static bool nodeWrite(Node& n, const char* text) {
 static void nodeDrop(Node& n) {
   if (n.up.exchange(false)) {
     --nodesUp;
-    Serial.printf("Node %d disconnected\n", (int)(&n - nodes) + 1);
+    note("Node %d disconnected", (int)(&n - nodes) + 1);
   }
   if (n.client && n.client->isConnected()) n.client->disconnect();
 }
@@ -162,23 +190,43 @@ static bool nodeConnect(Node& n) {
   n.in.clear();
   n.acked[0] = '\0';
   n.askTime = false;
-  if (!n.client->connect(NimBLEAddress(n.addr, n.type))) return false;
+  const NimBLEAddress addr(n.addr, n.type);
+  const std::string who = addr.toString();
+  bool ok = n.client->connect(addr);
+  if (!ok) {  // once more without asking for bigger packets
+    const int first = n.client->getLastError();
+    if (n.client->isConnected()) n.client->disconnect();
+    delay(300);
+    ok = n.client->connect(addr, true, false, false);
+    if (!ok) {
+      note("%s: no connection (error %d, then %d)", who.c_str(), first, n.client->getLastError());
+      return false;
+    }
+  }
   NimBLERemoteService* svc = n.client->getService(SVC_UUID);
+  if (!svc && n.client->isConnected() && n.client->discoverAttributes()) svc = n.client->getService(SVC_UUID);
   NimBLERemoteCharacteristic* rsp = svc ? svc->getCharacteristic(RSP_UUID) : nullptr;
   n.cmd = svc ? svc->getCharacteristic(CMD_UUID) : nullptr;
   Node* self = &n;
-  if (!n.cmd || !rsp || !rsp->subscribe(true, [self](NimBLERemoteCharacteristic*, uint8_t* d, size_t len, bool) {
+  const char* problem = !svc ? "service not found" : !n.cmd ? "command channel not found" : !rsp ? "reply channel not found" : nullptr;
+  if (!problem && !rsp->subscribe(true, [self](NimBLERemoteCharacteristic*, uint8_t* d, size_t len, bool) {
         self->in.add(d, len, [self](const char* s, size_t k) { nodeLine(*self, s, k); });
-      })) {
+      })) problem = "could not subscribe";
+  if (problem) {
+    note("%s: %s (error %d, link %s)", who.c_str(), problem, n.client->getLastError(),
+         n.client->isConnected() ? "up" : "lost");
+    n.cmd = nullptr;
     n.client->disconnect();
     return false;
   }
   n.sentAt = millis() - 2500;
   n.up = true;
   ++nodesUp;
-  Serial.printf("Node %d connected: %s\n", id, n.client->getPeerAddress().toString().c_str());
+  note("Node %d connected: %s, packet size %u", id, who.c_str(), n.client->getMTU());
   return true;
 }
+
+static std::atomic<int> seenDevices{0}, seenBoards{0}, seenRssi{-128};
 
 // Scans BLE to find nodes. Also reports devices when the bridge does BLE itself.
 static void bleScan(uint32_t ms, uint32_t pairUntil) {
@@ -186,6 +234,7 @@ static void bleScan(uint32_t ms, uint32_t pairUntil) {
   const NimBLEUUID uuid(SVC_UUID);
   NimBLEScanResults r = s->getResults(ms, false);
   const NimBLEAdvertisedDevice* best = nullptr;
+  int candidates = 0, strongest = -128;
   for (int i = 0; i < r.getCount(); ++i) {
     const NimBLEAdvertisedDevice* d = r.getDevice(i);
     const uint64_t a = (uint64_t)d->getAddress();
@@ -195,8 +244,11 @@ static void bleScan(uint32_t ms, uint32_t pairUntil) {
       known = true;
       if (!n.up) n.retryAt = 0;  // it is here: connect now
     }
-    if (!known && d->isAdvertisingService(uuid) && d->getRSSI() >= PAIR_RSSI &&
-        (!best || d->getRSSI() > best->getRSSI())) best = d;
+    if (!known && d->isAdvertisingService(uuid)) {
+      ++candidates;
+      if (d->getRSSI() > strongest) strongest = d->getRSSI();
+      if (d->getRSSI() >= PAIR_RSSI && !skipped(a) && (!best || d->getRSSI() > best->getRSSI())) best = d;
+    }
     if (bridgeBle && !known) {
       Event e;
       e.type = EV_BLE_SEEN;
@@ -210,18 +262,30 @@ static void bleScan(uint32_t ms, uint32_t pairUntil) {
       if (xQueueSend(dataQ, &e, 0) != pdTRUE) ++lost;
     }
   }
+  seenDevices = r.getCount();
+  seenBoards = candidates;
+  seenRssi = strongest;
+  uint64_t found = 0;
+  uint8_t foundType = 0;
   if (best && (int32_t)(pairUntil - millis()) > 0) {
-    for (Node& n : nodes) {
-      if (n.addr) continue;
-      n.addr = (uint64_t)best->getAddress();
-      n.type = best->getAddress().getType();
-      n.retryAt = 0;
-      saveNodes();
-      Serial.printf("New node saved: %s\n", best->getAddress().toString().c_str());
-      break;
-    }
+    found = (uint64_t)best->getAddress();
+    foundType = best->getAddress().getType();
+    note("Trying %s, signal %d", best->getAddress().toString().c_str(), best->getRSSI());
   }
-  s->clearResults();
+  s->clearResults();  // "best" is gone from here on
+  if (!found) return;
+  for (Node& n : nodes) {
+    if (n.addr) continue;
+    n.addr = found;
+    n.type = foundType;
+    if (nodeConnect(n)) {
+      saveNodes();  // only boards that really work are remembered
+    } else {
+      n.addr = 0;
+      skipFor(found, 10000);
+    }
+    break;
+  }
 }
 
 static void nodeTask(void*) {
@@ -230,7 +294,8 @@ static void nodeTask(void*) {
   uint32_t pairUntil = millis() + (any ? 0 : PAIR_MS), lastScan = 0;
   for (;;) {
     if (repair.exchange(false)) {
-      Serial.println("Nodes forgotten, pairing for 2 minutes");
+      note("Nodes forgotten, pairing again");
+      memset(skips, 0, sizeof(skips));
       for (Node& n : nodes) { nodeDrop(n); n.addr = 0; }
       saveNodes();
       pairUntil = millis() + PAIR_MS;
@@ -364,13 +429,13 @@ void setup() {
   Serial.begin(115200);
   Serial.setTxTimeoutMs(0);  // never wait for a computer that is not there
   delay(300);
-  Serial.println("\n=== Biscuit-compatible bridge for XIAO ESP32-C5, build 0.1.0 ===");
+  Serial.println("\n=== Biscuit-compatible bridge for XIAO ESP32-C5, build 0.1.1 ===");
   pinMode(LED_PIN, OUTPUT);
   pinMode(PAIR_PIN, INPUT_PULLUP);
   phoneQ = xQueueCreate(10, sizeof(Event));
   dataQ = xQueueCreate(60, sizeof(Event));
 
-  prefs.begin("bridge");
+  prefs.begin("bridge2");  // new name: 0.1.0 could save boards that never connected
   for (int i = 0; i < NODES; ++i) {
     char k[4] = {'a', (char)('0' + i), 0};
     nodes[i].addr = prefs.getULong64(k, 0);
@@ -419,7 +484,8 @@ void setup() {
   adv->setScanResponseData(sr);
   Serial.println(adv->start() ? "Ready" : "Bluetooth advertising failed");
 
-  xTaskCreate(nodeTask, "nodes", 8192, nullptr, 1, nullptr);
+  note("Started (reset reason %d)", (int)esp_reset_reason());
+  xTaskCreate(nodeTask, "nodes", 10240, nullptr, 1, nullptr);
 }
 
 void loop() {
@@ -434,5 +500,9 @@ void loop() {
                   (unsigned long)last, app.subscribed(), (int)nodesUp, wanted.load(),
                   (unsigned long)nodes[0].records, (unsigned long)nodes[1].records, (unsigned long)app.sent(),
                   (unsigned long)app.dropped(), (unsigned long)lost, (unsigned)ESP.getFreeHeap());
+    Serial.printf("  last BLE scan: %d devices, %d unpaired boards, strongest %d; saved nodes: %d\n", (int)seenDevices,
+                  (int)seenBoards, (int)seenRssi, (nodes[0].addr != 0) + (nodes[1].addr != 0));
+    const uint32_t c = noteCount;
+    for (uint32_t i = c > 5 ? c - 5 : 0; i < c; ++i) Serial.printf("  %s\n", notes[i % 5]);
   }
 }
