@@ -289,9 +289,7 @@ static void bleScan(uint32_t ms, uint32_t pairUntil) {
 }
 
 static void nodeTask(void*) {
-  bool any = false;
-  for (Node& n : nodes) any |= n.addr != 0;
-  uint32_t pairUntil = millis() + (any ? 0 : PAIR_MS), lastScan = 0;
+  uint32_t pairUntil = millis() + PAIR_MS, lastScan = 0;  // a free slot can also be filled after each start
   for (;;) {
     if (repair.exchange(false)) {
       note("Nodes forgotten, pairing again");
@@ -429,7 +427,7 @@ void setup() {
   Serial.begin(115200);
   Serial.setTxTimeoutMs(0);  // never wait for a computer that is not there
   delay(300);
-  Serial.println("\n=== Biscuit-compatible bridge for XIAO ESP32-C5, build 0.1.1 ===");
+  Serial.println("\n=== Biscuit-compatible bridge for XIAO ESP32-C5, build 0.1.2 ===");
   pinMode(LED_PIN, OUTPUT);
   pinMode(PAIR_PIN, INPUT_PULLUP);
   phoneQ = xQueueCreate(10, sizeof(Event));
@@ -468,6 +466,7 @@ void setup() {
   readOnly(info, 0x2A24, INFO_MODEL);
   readOnly(info, 0x2A26, INFO_VERSION);
   info->start();
+  server->start();
 
   NimBLEScan* s = NimBLEDevice::getScan();
   s->setActiveScan(false);

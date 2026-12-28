@@ -35,8 +35,9 @@ The board reports itself as `Biscuit DIY` `v1.17.0`, because the app keeps recon
 - Works with this repo's ESP32 firmware and PURE-WARDRIVER with Cluster on
 - The nodes cover 2.4 GHz WiFi and BLE; the bridge scans 5 GHz. With no node it scans everything
 - Repeats heard by both nodes are sent to the app once
+- Needs NimBLE-Arduino 2.3.9 or newer: older versions crash while scanning on the C5
 - At most two nodes: the Bluetooth library allows three links and the phone uses one
-- Only boards very close by can be added, and only during pairing. Hold BOOT for 3 seconds to start over
+- Only boards very close by can be added, and only in the first two minutes after power-up while a slot is free. Hold BOOT for 3 seconds to start over
 
 ## Credits
 - Protocol: [Biscuit Wiki, 3rd-Party Integration](https://codehedge.github.io/Biscuit-Wiki/3rd-party-integration/)
