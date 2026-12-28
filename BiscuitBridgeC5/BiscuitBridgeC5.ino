@@ -16,6 +16,8 @@
 #include <atomic>
 #include "BridgeLink.h"
 
+struct Node;  // the Arduino builder lists functions before the struct appears
+
 static const char* INFO_MAKER = "Biscuit Shop";
 static const char* INFO_MODEL = "Biscuit DIY";
 static const char* INFO_VERSION = "v1.17.0";
@@ -26,7 +28,7 @@ static const uint32_t PAIR_MS = 120000;
 static const bool PASSIVE_SCAN = true;
 static const uint32_t DWELL_MS = 150;
 static const int LED_PIN = 27;        // yellow user LED, on when LOW
-static const int BOOT_PIN = 28;       // hold 3 s to forget the nodes and pair again
+static const int PAIR_PIN = 28;       // hold 3 s to forget the nodes and pair again
 
 #define SVC_UUID "4fafc201-1fb5-459e-8fcc-c5c9c331914b"
 #define CMD_UUID "beb5483e-36e1-4688-b7f5-ea07361b26a8"
@@ -283,7 +285,7 @@ static void led() {
 
 static void button() {
   static uint32_t since = 0;
-  if (digitalRead(BOOT_PIN) == HIGH) since = 0;
+  if (digitalRead(PAIR_PIN) == HIGH) since = 0;
   else if (!since) since = millis() | 1;
   else if (millis() - since > 3000) { repair = true; since = millis() | 1; }
 }
@@ -364,7 +366,7 @@ void setup() {
   delay(300);
   Serial.println("\n=== Biscuit-compatible bridge for XIAO ESP32-C5, build 0.1.0 ===");
   pinMode(LED_PIN, OUTPUT);
-  pinMode(BOOT_PIN, INPUT_PULLUP);
+  pinMode(PAIR_PIN, INPUT_PULLUP);
   phoneQ = xQueueCreate(10, sizeof(Event));
   dataQ = xQueueCreate(60, sizeof(Event));
 
