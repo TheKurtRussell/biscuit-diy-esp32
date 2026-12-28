@@ -29,6 +29,9 @@ Do not update this board from the app. Those files are for the ESP32-C5.
 
 The board reports itself as `Biscuit DIY` `v1.17.0`, because the app keeps reconnecting without those details.
 
+## Screen version
+`BiscuitDIYESP32OLED` is the same scanner for the ideaspark ESP32 OLED-0.96 V3.0 (SSD1306, SDA 21, SCL 22, address 0x3C). It shows the state, devices found and scan time. Counts are of different addresses, so phones that change theirs count more than once. Tap BOOT to turn the picture; hold it for 1 second to switch the screen off or on.
+
 ## Bridge (XIAO ESP32-C5)
 `BiscuitBridgeC5` joins two boards into one for the app. It connects to them over Bluetooth, the same way the phone would, so they need no changes. Pairing with two nodes works on hardware; long runs are not proven yet.
 

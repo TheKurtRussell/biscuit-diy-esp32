@@ -28,6 +28,15 @@
 <p>LED: fast blink is waiting for the app, slow blink is connected, solid is scanning.</p>
 <p>This replaces whatever firmware is on the board.</p>
 
+<h1>Same scanner, with a screen</h1>
+<p>Only for the ideaspark board marked <b>ESP32 OLED-0.96 V3.0</b> on the back. Shows the state, devices found and scan time.</p>
+<esp-web-install-button manifest="manifest-oled.json">
+  <button slot="activate">Connect and install screen version</button>
+  <p slot="unsupported">Open this page in Chrome or Edge on a computer.</p>
+</esp-web-install-button>
+<p>Tap BOOT to turn the picture. Hold BOOT for 1 second to switch the screen off or on. To go back, install the version above.</p>
+<p><small>Screen version 0.1.0</small></p>
+
 <h1>Bridge for the XIAO ESP32-C5</h1>
 <p>Joins up to two boards so the app sees one Biscuit, and adds 5 GHz. With two boards, one scans 2.4 GHz WiFi and the other Bluetooth. The nodes keep their own firmware.</p>
 <esp-web-install-button manifest="manifest-bridge.json">

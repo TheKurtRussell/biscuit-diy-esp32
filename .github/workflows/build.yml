@@ -34,6 +34,34 @@ jobs:
         with:
           name: firmware
           path: site
+  oled:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Same app protocol as the plain version
+        run: cmp BiscuitDIYESP32/BiscuitLink.h BiscuitDIYESP32OLED/BiscuitLink.h
+      - uses: arduino/setup-arduino-cli@v2
+      - name: Install ESP32 core and NimBLE
+        run: |
+          arduino-cli config init
+          arduino-cli config add board_manager.additional_urls https://espressif.github.io/arduino-esp32/package_esp32_index.json
+          arduino-cli core update-index
+          arduino-cli core install esp32:esp32@3.2.0
+          arduino-cli lib install "NimBLE-Arduino@2.3.8" "U8g2@2.37.1"
+      - name: Compile
+        run: arduino-cli compile --fqbn esp32:esp32:esp32:PartitionScheme=min_spiffs --output-dir build BiscuitDIYESP32OLED
+      - name: Collect web flasher files
+        run: |
+          mkdir oled
+          cp build/BiscuitDIYESP32OLED.ino.bootloader.bin oled/bootloader.bin
+          cp build/BiscuitDIYESP32OLED.ino.partitions.bin oled/partitions.bin
+          cp build/BiscuitDIYESP32OLED.ino.bin oled/firmware.bin
+          cp "$(find ~/.arduino15/packages/esp32/hardware/esp32 -name boot_app0.bin | head -1)" oled/boot_app0.bin
+          ls -l oled
+      - uses: actions/upload-artifact@v4
+        with:
+          name: oled
+          path: oled
   bridge:
     runs-on: ubuntu-latest
     steps:
@@ -65,7 +93,7 @@ jobs:
           path: bridge
   # Free GitHub accounts can only publish a page from a public repo.
   publish:
-    needs: [build, bridge]
+    needs: [build, oled, bridge]
     if: ${{ !github.event.repository.private && github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-latest
     permissions:
@@ -86,6 +114,10 @@ jobs:
         with:
           name: bridge
           path: site/bridge
+      - uses: actions/download-artifact@v4
+        with:
+          name: oled
+          path: site/oled
       - uses: actions/upload-pages-artifact@v3
         with:
           path: site
