@@ -34,13 +34,39 @@ jobs:
         with:
           name: firmware
           path: site
-      - uses: actions/upload-pages-artifact@v3
+  bridge:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Test the bridge logic
+        run: g++ -std=c++17 -Wall test/test_bridge.cpp -o /tmp/t && /tmp/t
+      - uses: arduino/setup-arduino-cli@v2
+      - name: Install ESP32 core and NimBLE
+        run: |
+          arduino-cli config init
+          arduino-cli config add board_manager.additional_urls https://espressif.github.io/arduino-esp32/package_esp32_index.json
+          arduino-cli core update-index
+          arduino-cli core install esp32:esp32@3.3.4
+          arduino-cli lib install "NimBLE-Arduino@2.3.8"
+      - name: Compile
+        run: arduino-cli compile --fqbn esp32:esp32:XIAO_ESP32C5:PartitionScheme=default_8MB --output-dir build BiscuitBridgeC5
+      - name: Collect web flasher files
+        run: |
+          mkdir bridge
+          cp build/BiscuitBridgeC5.ino.bootloader.bin bridge/bootloader.bin
+          cp build/BiscuitBridgeC5.ino.partitions.bin bridge/partitions.bin
+          cp build/BiscuitBridgeC5.ino.bin bridge/firmware.bin
+          cp build/BiscuitBridgeC5.ino.merged.bin bridge/biscuit-bridge-full.bin
+          cp "$(find ~/.arduino15/packages/esp32/hardware/esp32 -name boot_app0.bin | head -1)" bridge/boot_app0.bin
+          ls -l bridge
+      - uses: actions/upload-artifact@v4
         with:
-          path: site
+          name: bridge
+          path: bridge
   # Free GitHub accounts can only publish a page from a public repo.
   publish:
-    needs: build
-    if: ${{ !github.event.repository.private }}
+    needs: [build, bridge]
+    if: ${{ !github.event.repository.private && github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-latest
     permissions:
       pages: write
@@ -52,5 +78,16 @@ jobs:
       name: github-pages
       url: ${{ steps.deploy.outputs.page_url }}
     steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: firmware
+          path: site
+      - uses: actions/download-artifact@v4
+        with:
+          name: bridge
+          path: site/bridge
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: site
       - id: deploy
         uses: actions/deploy-pages@v4

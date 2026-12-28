@@ -29,6 +29,15 @@ Do not update this board from the app. Those files are for the ESP32-C5.
 
 The board reports itself as `Biscuit DIY` `v1.17.0`, because the app keeps reconnecting without those details.
 
+## Bridge (XIAO ESP32-C5)
+`BiscuitBridgeC5` joins two boards into one for the app. It connects to them over Bluetooth, the same way the phone would, so they need no changes. Tested against a simulated app and nodes, not yet on hardware.
+
+- Works with this repo's ESP32 firmware and PURE-WARDRIVER with Cluster on
+- The nodes cover 2.4 GHz WiFi and BLE; the bridge scans 5 GHz. With no node it scans everything
+- Repeats heard by both nodes are sent to the app once
+- At most two nodes: the Bluetooth library allows three links and the phone uses one
+- Only boards very close by can be added, and only during pairing. Hold BOOT for 3 seconds to start over
+
 ## Credits
 - Protocol: [Biscuit Wiki, 3rd-Party Integration](https://codehedge.github.io/Biscuit-Wiki/3rd-party-integration/)
 - Device details the app expects: [PURE-WARDRIVER](https://github.com/RocketDevil/PURE-WARDRIVER) by RocketDevil (MIT)

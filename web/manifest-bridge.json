@@ -1,0 +1,28 @@
+{
+  "name": "Biscuit-compatible bridge (XIAO ESP32-C5)",
+  "version": "0.1.0",
+  "new_install_prompt_erase": true,
+  "builds": [
+    {
+      "chipFamily": "ESP32-C5",
+      "parts": [
+        {
+          "path": "bridge/bootloader.bin",
+          "offset": 8192
+        },
+        {
+          "path": "bridge/partitions.bin",
+          "offset": 32768
+        },
+        {
+          "path": "bridge/boot_app0.bin",
+          "offset": 57344
+        },
+        {
+          "path": "bridge/firmware.bin",
+          "offset": 65536
+        }
+      ]
+    }
+  ]
+}

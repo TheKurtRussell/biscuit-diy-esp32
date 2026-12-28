@@ -27,5 +27,19 @@
 </ol>
 <p>LED: fast blink is waiting for the app, slow blink is connected, solid is scanning.</p>
 <p>This replaces whatever firmware is on the board.</p>
+
+<h1>Bridge for the XIAO ESP32-C5</h1>
+<p>Joins up to two boards so the app sees one Biscuit, and adds 5 GHz. The nodes keep their own firmware.</p>
+<esp-web-install-button manifest="manifest-bridge.json">
+  <button slot="activate">Connect and install bridge</button>
+  <p slot="unsupported">Open this page in Chrome or Edge on a computer.</p>
+</esp-web-install-button>
+<ol>
+  <li>Hold BOOT, tap RESET, release BOOT, then press the button above.</li>
+  <li>If this page cannot flash it, download <a href="bridge/biscuit-bridge-full.bin" download>the full image</a> and write it at offset 0x0 with another flasher.</li>
+  <li>Disconnect the app from both nodes, then put them right next to the bridge for the first two minutes.</li>
+  <li>When the LED is solid, connect the app to "Biscuit".</li>
+</ol>
+<p>LED: fast blink is looking for nodes, slow blink is one node, solid is two. Hold BOOT for 3 seconds to pair again.</p>
 </body>
 </html>
