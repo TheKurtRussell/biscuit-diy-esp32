@@ -2,7 +2,7 @@
 
 Lets an ESP32-D0WD / WROOM-32 / WROOM-32U board connect straight to the Biscuit Manager app and wardrive. No Biscuit Pro or Ultra needed. 2.4 GHz WiFi and BLE, listening only.
 
-**Status: experimental, not yet tested on hardware.** Unofficial; not made or endorsed by Biscuit Shop.
+**Status: experimental.** Works on an ESP32-D0WD-V3. Unofficial; not made or endorsed by Biscuit Shop.
 
 ## Publish the flasher
 1. Make this repo public (Settings > General > Danger Zone).
@@ -30,10 +30,10 @@ Do not update this board from the app. Those files are for the ESP32-C5.
 The board reports itself as `Biscuit DIY` `v1.17.0`, because the app keeps reconnecting without those details.
 
 ## Bridge (XIAO ESP32-C5)
-`BiscuitBridgeC5` joins two boards into one for the app. It connects to them over Bluetooth, the same way the phone would, so they need no changes. Tested against a simulated app and nodes, not yet on hardware.
+`BiscuitBridgeC5` joins two boards into one for the app. It connects to them over Bluetooth, the same way the phone would, so they need no changes. Pairing with two nodes works on hardware; long runs are not proven yet.
 
 - Works with this repo's ESP32 firmware and PURE-WARDRIVER with Cluster on
-- The nodes cover 2.4 GHz WiFi and BLE; the bridge scans 5 GHz. With no node it scans everything
+- In a full wardrive node 1 scans 2.4 GHz WiFi, node 2 BLE and the bridge 5 GHz. If one node drops out the other does both; with no node the bridge scans everything
 - Repeats heard by both nodes are sent to the app once
 - Needs NimBLE-Arduino 2.3.9 or newer: older versions crash while scanning on the C5
 - At most two nodes: the Bluetooth library allows three links and the phone uses one

@@ -3,8 +3,9 @@
 //
 //   phone  <--Bluetooth-->  this bridge  <--Bluetooth-->  node 1, node 2
 //
-// The nodes keep their own firmware. They cover 2.4 GHz WiFi and BLE while the
-// bridge scans 5 GHz. With no node connected it scans everything itself.
+// The nodes keep their own firmware. Node 1 covers 2.4 GHz WiFi, node 2 BLE and
+// the bridge 5 GHz. If one node drops out the other does both; with no node the
+// bridge scans everything itself.
 // Listens only: attack and update commands are refused. MIT License.
 //
 // Unofficial. Not made or endorsed by Biscuit Shop.
@@ -44,7 +45,7 @@ struct Event { EventType type; uint16_t len; int8_t rssi; uint8_t mac[6]; char d
 static QueueHandle_t phoneQ, dataQ;  // the phone's queue is never blocked by scan data
 static std::atomic<uint32_t> lost{0};
 
-static std::atomic<const char*> wanted{"stopscan"};  // command the nodes should be running
+static std::atomic<const char*> wanted[NODES];       // command each node should be running
 static std::atomic<bool> bridgeBle{false};           // bridge scans BLE itself (no nodes)
 static std::atomic<int> nodesUp{0};
 static std::atomic<bool> repair{false};
@@ -312,7 +313,7 @@ static void nodeTask(void*) {
         portEXIT_CRITICAL(&timeLock);
         if (t[0]) { n.askTime = false; nodeWrite(n, t); }
       }
-      const char* want = wanted;
+      const char* want = wanted[&n - nodes];
       if (strcmp(n.acked, want) != 0 && millis() - n.sentAt > 3000) {
         n.sentAt = millis();
         char line[40];
@@ -365,10 +366,11 @@ static void pump() {
       strncpy(timeSync, t.c_str(), sizeof(timeSync) - 1);
       portEXIT_CRITICAL(&timeLock);
     }
-    wanted = app.nodeCommand();
     staChr->setValue(app.status());
   }
-  bridgeBle = app.ble() && nodesUp == 0;
+  const int up = nodesUp;  // roles change by themselves when a node comes or goes
+  for (int i = 0; i < NODES; ++i) wanted[i] = app.nodeCommand(i, up);
+  bridgeBle = app.ble() && up == 0;
   for (int i = 0; i < 20 && xQueueReceive(dataQ, &e, 0) == pdTRUE; ++i) {
     if (e.type == EV_NODE_LINE) app.fromNode(std::string(e.data, e.len));
     else app.bt(e.mac, e.data, e.rssi);
@@ -427,9 +429,10 @@ void setup() {
   Serial.begin(115200);
   Serial.setTxTimeoutMs(0);  // never wait for a computer that is not there
   delay(300);
-  Serial.println("\n=== Biscuit-compatible bridge for XIAO ESP32-C5, build 0.1.2 ===");
+  Serial.println("\n=== Biscuit-compatible bridge for XIAO ESP32-C5, build 0.1.3 ===");
   pinMode(LED_PIN, OUTPUT);
   pinMode(PAIR_PIN, INPUT_PULLUP);
+  for (auto& w : wanted) w = "stopscan";
   phoneQ = xQueueCreate(10, sizeof(Event));
   dataQ = xQueueCreate(60, sizeof(Event));
 
@@ -495,9 +498,10 @@ void loop() {
   static uint32_t last = 0;
   if (millis() - last > 10000) {
     last = millis();
-    Serial.printf("[%lu] app=%d nodes=%d running=%s node1=%lu node2=%lu sent=%lu dropped=%lu lost=%lu free=%u\n",
-                  (unsigned long)last, app.subscribed(), (int)nodesUp, wanted.load(),
-                  (unsigned long)nodes[0].records, (unsigned long)nodes[1].records, (unsigned long)app.sent(),
+    Serial.printf("[%lu] app=%d nodes=%d node1=%lu (%s) node2=%lu (%s) sent=%lu dropped=%lu lost=%lu free=%u\n",
+                  (unsigned long)last, app.subscribed(), (int)nodesUp,
+                  (unsigned long)nodes[0].records, nodes[0].up ? nodes[0].acked : "away",
+                  (unsigned long)nodes[1].records, nodes[1].up ? nodes[1].acked : "away", (unsigned long)app.sent(),
                   (unsigned long)app.dropped(), (unsigned long)lost, (unsigned)ESP.getFreeHeap());
     Serial.printf("  last BLE scan: %d devices, %d unpaired boards, strongest %d; saved nodes: %d\n", (int)seenDevices,
                   (int)seenBoards, (int)seenRssi, (nodes[0].addr != 0) + (nodes[1].addr != 0));

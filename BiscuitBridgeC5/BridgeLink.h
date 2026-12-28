@@ -58,9 +58,10 @@ class Link {
   uint32_t dropped() const { return dropped_; }
   const std::string& timeSync() const { return time_; }  // passed on to the nodes
 
-  // What the 2.4 GHz nodes should be doing right now.
-  const char* nodeCommand() const {
-    if (w24_ && ble_) return "wardriveall";
+  // What a node should be doing right now. With two nodes connected the work is
+  // split: the first takes 2.4 GHz WiFi, the second BLE. A lone node does both.
+  const char* nodeCommand(int node, int connected) const {
+    if (w24_ && ble_) return connected < 2 ? "wardriveall" : node == 0 ? "wardrive" : "btwardrive";
     if (w24_) return "wardrive";
     if (ble_) return "btwardrive";
     return "stopscan";

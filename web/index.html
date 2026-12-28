@@ -29,7 +29,7 @@
 <p>This replaces whatever firmware is on the board.</p>
 
 <h1>Bridge for the XIAO ESP32-C5</h1>
-<p>Joins up to two boards so the app sees one Biscuit, and adds 5 GHz. The nodes keep their own firmware.</p>
+<p>Joins up to two boards so the app sees one Biscuit, and adds 5 GHz. With two boards, one scans 2.4 GHz WiFi and the other Bluetooth. The nodes keep their own firmware.</p>
 <esp-web-install-button manifest="manifest-bridge.json">
   <button slot="activate">Connect and install bridge</button>
   <p slot="unsupported">Open this page in Chrome or Edge on a computer.</p>
@@ -42,6 +42,6 @@
 </ol>
 <p>LED: fast blink is looking for nodes, slow blink is one node, solid is two. Hold BOOT for 3 seconds to pair again.</p>
 <p>If it will not pair: press the button above, pick the board, open <b>Logs &amp; Console</b> and leave it for a minute. The log repeats what went wrong every 10 seconds.</p>
-<p><small>Bridge version 0.1.2</small></p>
+<p><small>Bridge version 0.1.3</small></p>
 </body>
 </html>
