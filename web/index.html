@@ -1,0 +1,31 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ESP32 scanner flasher</title>
+<script type="module" src="https://unpkg.com/esp-web-tools@10/dist/web/install-button.js?module"></script>
+<style>
+  :root { color-scheme: light dark; }
+  body { font: 17px/1.55 system-ui, sans-serif; max-width: 38rem; margin: 3rem auto; padding: 0 1.25rem; }
+  h1 { font-size: 1.7rem; line-height: 1.2; }
+  button { font: inherit; font-weight: 600; padding: .7rem 1.3rem; border: 0; border-radius: .5rem; background: #a8541c; color: #fff; cursor: pointer; }
+  li { margin: .35rem 0; }
+</style>
+</head>
+<body>
+<h1>Biscuit Manager scanner for the original ESP32</h1>
+<p>2.4 GHz WiFi and BLE wardriving for ESP32-D0WD, WROOM-32 and WROOM-32U boards. Unofficial and experimental.</p>
+<esp-web-install-button manifest="manifest.json">
+  <button slot="activate">Connect and install</button>
+  <p slot="unsupported">Open this page in Chrome or Edge on a computer.</p>
+</esp-web-install-button>
+<ol>
+  <li>Plug the board in with a USB data cable and press the button above.</li>
+  <li>If it does not connect, hold BOOT on the board while it tries.</li>
+  <li>Open Biscuit Manager, connect to "Biscuit" and start a wardrive.</li>
+</ol>
+<p>LED: fast blink is waiting for the app, slow blink is connected, solid is scanning.</p>
+<p>This replaces whatever firmware is on the board.</p>
+</body>
+</html>

@@ -1,0 +1,34 @@
+# Biscuit Manager scanner for the original ESP32
+
+Lets an ESP32-D0WD / WROOM-32 / WROOM-32U board connect straight to the Biscuit Manager app and wardrive. No Biscuit Pro or Ultra needed. 2.4 GHz WiFi and BLE, listening only.
+
+**Status: experimental, not yet tested on hardware.** Unofficial; not made or endorsed by Biscuit Shop.
+
+## Publish the flasher
+1. Make this repo public (Settings > General > Danger Zone).
+2. Settings > Pages > Source: **GitHub Actions**.
+3. Actions > Build and publish web flasher > Run workflow. Its page link is the web flasher.
+
+## Use
+1. Make sure no other Biscuit-compatible board is on nearby: they all show up as "Biscuit".
+2. Open Biscuit Manager, connect, and start a wardrive. The phone supplies the location.
+
+| LED (GPIO 2) | Meaning |
+| --- | --- |
+| Fast blink | Waiting for the app |
+| Slow blink | Connected |
+| Solid | Scanning |
+
+Serial log: 115200 baud.
+
+## What works
+- `wardriveall`, `wardrive`, `btwardrive`, `scanap`, `scanall` (access points only), `sniffbt` (all devices)
+- Everything else answers `unsupported`: 5 GHz, Flock, attacks, Evil Portal and firmware updates
+
+Do not update this board from the app. Those files are for the ESP32-C5.
+
+The board reports itself as `Biscuit DIY` `v1.17.0`, because the app keeps reconnecting without those details.
+
+## Credits
+- Protocol: [Biscuit Wiki, 3rd-Party Integration](https://codehedge.github.io/Biscuit-Wiki/3rd-party-integration/)
+- Device details the app expects: [PURE-WARDRIVER](https://github.com/RocketDevil/PURE-WARDRIVER) by RocketDevil (MIT)
