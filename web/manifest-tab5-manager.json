@@ -7,12 +7,12 @@
       "chipFamily": "ESP32-P4",
       "parts": [
         {
-          "path": "tab5manager/start-slot2.bin",
-          "offset": 57344
-        },
-        {
           "path": "tab5manager/firmware.bin",
           "offset": 6356992
+        },
+        {
+          "path": "tab5manager/start-slot2.bin",
+          "offset": 57344
         }
       ]
     }

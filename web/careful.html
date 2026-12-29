@@ -1,0 +1,36 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Careful installer</title>
+<script src="installer/md5.min.js"></script>
+<script type="module" src="installer/install-button.js"></script>
+<style>body{font-family:system-ui,sans-serif;max-width:640px;margin:2rem auto;padding:0 1rem;line-height:1.5}</style>
+</head>
+<body>
+<h1>Careful installer</h1>
+<p>Use this if the normal page stops with an error such as "Failed to leave compressed flash mode". It sends the files without compression and compares a checksum of what is on the board at the end. It is slower.</p>
+<p>Plug the board straight into the computer, not through a hub, and close other pages or programs that use it.</p>
+<h2>Tab5 manager</h2>
+<esp-web-install-button manifest="manifest-tab5-manager.json"><button slot="activate">Connect and install Tab5 manager</button><p slot="unsupported">Open this page in Chrome or Edge on a computer.</p></esp-web-install-button>
+<p><b>Leave "Erase device" unticked: erasing removes SquachWatch.</b></p>
+<h2>Tab5 check</h2>
+<esp-web-install-button manifest="manifest-tab5-check.json"><button slot="activate">Connect and install Tab5 check</button><p slot="unsupported">Open this page in Chrome or Edge on a computer.</p></esp-web-install-button>
+<p><b>Leave "Erase device" unticked: erasing removes SquachWatch.</b></p>
+<h2>Bridge for the XIAO ESP32-C5</h2>
+<esp-web-install-button manifest="manifest-bridge.json"><button slot="activate">Connect and install Bridge for the XIAO ESP32-C5</button><p slot="unsupported">Open this page in Chrome or Edge on a computer.</p></esp-web-install-button>
+
+<h2>Cardputer ADV manager</h2>
+<esp-web-install-button manifest="manifest-manager.json"><button slot="activate">Connect and install Cardputer ADV manager</button><p slot="unsupported">Open this page in Chrome or Edge on a computer.</p></esp-web-install-button>
+<p><b>This replaces everything on the Cardputer, Launcher included. To keep Launcher, use the .bin file instead.</b></p>
+<h2>Scanner for the ideaspark ESP32 with a screen</h2>
+<esp-web-install-button manifest="manifest-oled.json"><button slot="activate">Connect and install Scanner for the ideaspark ESP32 with a screen</button><p slot="unsupported">Open this page in Chrome or Edge on a computer.</p></esp-web-install-button>
+
+<h2>Scanner for the original ESP32</h2>
+<esp-web-install-button manifest="manifest.json"><button slot="activate">Connect and install Scanner for the original ESP32</button><p slot="unsupported">Open this page in Chrome or Edge on a computer.</p></esp-web-install-button>
+
+<p><a href="./">Back to the normal page</a></p>
+<p><small>Uses ESP Web Tools 10.5.2 (Apache 2.0) with those two changes, and js-md5 (MIT).</small></p>
+</body>
+</html>
