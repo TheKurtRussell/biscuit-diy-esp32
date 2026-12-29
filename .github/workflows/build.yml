@@ -136,7 +136,8 @@ jobs:
           mkdir tab5check
           cp BiscuitCheckTab5/.pio/build/check/firmware.bin tab5check/
           python3 BiscuitCheckTab5/make_slot2.py tab5check/start-slot2.bin
-          test $(stat -c %s tab5check/firmware.bin) -lt 6291456
+          python3 BiscuitCheckTab5/check_image.py tab5check/firmware.bin
+          python3 -c "d=open('tab5check/start-slot2.bin','rb').read(); print(d[:32].hex())"
           ls -l tab5check
       - uses: actions/upload-artifact@v4
         with:
