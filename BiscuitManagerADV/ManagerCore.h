@@ -47,7 +47,7 @@ class Nmea {
     for (int i = 0; i < n; ++i) if (s[i] < '0' || s[i] > '9') return false;
     return true;
   }
-  static bool degrees(const char* v, const char* hemi, double& out) {
+  static bool angle(const char* v, const char* hemi, double& out) {
     const char* dot = strchr(v, '.');
     const int whole = dot ? (int)(dot - v) : (int)strlen(v);
     if (whole < 3 || !*hemi) return false;
@@ -72,7 +72,7 @@ class Nmea {
     if (strlen(f[0]) != 5) return;
     if (!strcmp(f[0] + 2, "RMC") && n >= 10) {
       double lat, lon;
-      const bool ok = f[2][0] == 'A' && degrees(f[3], f[4], lat) && degrees(f[5], f[6], lon);
+      const bool ok = f[2][0] == 'A' && angle(f[3], f[4], lat) && angle(f[5], f[6], lon);
       // The clock can be right before the position is, but only trust it with a fix.
       if (ok && strlen(f[1]) >= 6 && strlen(f[9]) == 6 && digits(f[1], 6) && digits(f[9], 6)) {
         fix.hour = two(f[1]); fix.minute = two(f[1] + 2); fix.second = two(f[1] + 4);
