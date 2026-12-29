@@ -281,7 +281,7 @@ static void restartInto(Mode m) {
   closeLog();
   prefs.putUChar("mode", m);
   // Where we are now becomes "home" if the WiFi can be joined from here.
-  if (gps.fix.at && millis() - gps.fix.at < 600000) { prefs.putDouble("nearLat", gps.fix.lat); prefs.putDouble("nearLon", gps.fix.lon); }
+  if (gps.fix.at && millis() - gps.fix.at < 180000) { prefs.putDouble("nearLat", gps.fix.lat); prefs.putDouble("nearLon", gps.fix.lon); }
   else { prefs.remove("nearLat"); prefs.remove("nearLon"); }
   delay(100);
   ESP.restart();
@@ -387,7 +387,7 @@ static void onKey(char c, bool enter) {
   const bool counting = !driving && !holdUpload && uploadSet && toSend && atHome();
   busyAt = t;
   if (level == 3) { level = 0; M5Cardputer.Display.setBrightness(levels[0]); return; }  // any key wakes a dark screen
-  if (counting && !picking) { holdUpload = true; say("Upload cancelled. U sends later"); return; }
+  if (counting && !picking && !enter) { holdUpload = true; say("Cancelled. Press U to send later"); return; }
   if (c == 'b') { level = (uint8_t)((level + 1) % 4); M5Cardputer.Display.setBrightness(levels[level]); return; }
   if (picking) {
     if (c >= '1' && c <= '3' && (size_t)(c - '1') < choiceAddrs.size()) pair(choiceAddrs[c - '1']);
@@ -511,7 +511,8 @@ static std::string base64(const std::string& s) {
 }
 
 // True when nothing went wrong, also when there was nothing to send.
-static bool uploadAll() {
+// learnHome: only when asked for by hand, so home cannot drift.
+static bool uploadAll(bool learnHome) {
   if (!mountSd()) { tell("No SD card"); return false; }
   importConfig();
   const std::string ssid = saved_("ssid"), pass = saved_("pass"), wdg = saved_("wdg_key"), name = saved_("wigle_name"), token = saved_("wigle_token");
@@ -524,9 +525,12 @@ static bool uploadAll() {
     if (millis() - t > 25000) { tell("Could not join. S sets it up again"); return false; }
     delay(100);
   }
-  if (prefs.isKey("nearLat")) {
+  if (learnHome && prefs.isKey("nearLat")) {
     prefs.putDouble("homeLat", prefs.getDouble("nearLat"));
     prefs.putDouble("homeLon", prefs.getDouble("nearLon"));
+    tell("Joined. This is now home");
+  } else if (!prefs.isKey("homeLat")) {
+    tell("Joined, but no GPS: home not saved");
   }
   configTime(0, 0, "pool.ntp.org", "time.google.com");  // certificates need the date
   for (uint32_t t = millis(); time(nullptr) < 1700000000;) {
@@ -666,7 +670,7 @@ void setup() {
   if (mode != DRIVE) prefs.putUChar("mode", DRIVE);  // first, so a failure cannot repeat for ever
   if (mode == SETUP) setupPage();
   if (mode == UPLOAD || mode == UPLOAD_AUTO) {
-    const bool ok = uploadAll();
+    const bool ok = uploadAll(mode == UPLOAD);
     const uint8_t fails = prefs.getUChar("fails", 0);
     prefs.putUChar("fails", ok ? 0 : (uint8_t)(fails < 250 ? fails + 1 : fails));
     prefs.putBool("stay", true);  // no auto start until we have left home
