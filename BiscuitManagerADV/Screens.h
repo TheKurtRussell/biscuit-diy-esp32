@@ -10,7 +10,8 @@ struct Choice { char mac[18]; int rssi; };
 
 struct State {
   bool gpsTalking = false, fix = false, linked = false, sd = false, driving = false, confirmStop = false, autoStart = false;
-  bool paired = false;
+  int toSend = 0;
+  bool page2 = false;  // which half of the key hints
   int sats = 0, battery = -1, mph = 0;
   uint32_t wifi = 0, ble = 0, saved = 0, seconds = 0;
   char note[48] = "";
@@ -74,7 +75,10 @@ inline void home(LovyanGFX& g, const State& s) {
   g.setTextColor(DIM);
   snprintf(t, sizeof(t), "%lu rows", (unsigned long)s.saved);
   g.drawString(t, 238, 80);
-  if (!s.driving && s.autoStart) g.drawString("auto start on", 238, 95);
+  if (!s.driving && s.toSend) {
+    snprintf(t, sizeof(t), "%d to send%s", s.toSend, s.autoStart ? ", auto" : "");
+    g.drawString(t, 238, 95);
+  } else if (!s.driving && s.autoStart) g.drawString("auto start on", 238, 95);
   else if (s.fix) { snprintf(t, sizeof(t), "%d mph", s.mph); g.drawString(t, 238, 95); }
 
   g.fillRect(0, 114, 240, 21, s.confirmStop ? BAD : s.note[0] ? WARN : LINE);
@@ -83,7 +87,8 @@ inline void home(LovyanGFX& g, const State& s) {
   g.drawString(s.confirmStop ? "Press ENTER again to stop"
                : s.note[0]   ? s.note
                : s.driving   ? "ENTER stop     B dim"
-                             : "ENTER go  U send  P pair  A auto", 120, 125);
+               : s.page2     ? "A auto start   S setup   B dim"
+                             : "ENTER go   U send   P pair", 120, 125);
 }
 
 inline void pick(LovyanGFX& g, const State& s, const Choice* c, int n) {
@@ -103,6 +108,28 @@ inline void pick(LovyanGFX& g, const State& s, const Choice* c, int n) {
   g.drawString(n > 1 ? "Then only one should be left." : "Close the Biscuit app on your phone.", 4, 116);
 }
 
+inline void setup(LovyanGFX& g, const char* ssid, const char* pass, const char* qr) {
+  g.fillScreen(BG);
+  g.fillRect(4, 14, 107, 107, 0xFFFFFF);
+  g.qrcode(qr, 8, 18, 99);
+  g.setTextDatum(textdatum_t::top_left);
+  g.setFont(&fonts::Font4);
+  g.setTextColor(INK);
+  g.drawString("Setup", 120, 3);
+  g.setFont(&fonts::Font2);
+  g.setTextColor(CYAN);
+  g.drawString("Scan with camera", 120, 30);
+  g.setTextColor(DIM);
+  g.drawString("or join WiFi", 120, 47);
+  g.setTextColor(INK);
+  g.drawString(ssid, 120, 63);
+  g.drawString(pass, 120, 79);
+  g.setTextColor(DIM);
+  g.drawString("then open", 120, 97);
+  g.setTextColor(INK);
+  g.drawString("192.168.4.1", 120, 113);
+}
+
 inline void upload(LovyanGFX& g, const char* title, const char* const* lines, int n, int percent, bool done) {
   g.fillScreen(BG);
   g.setFont(&fonts::Font4);
@@ -116,7 +143,7 @@ inline void upload(LovyanGFX& g, const char* title, const char* const* lines, in
     g.fillRect(6, 100, 228 * percent / 100, 6, OK);
   }
   g.setTextColor(DIM);
-  g.drawString(done ? "Press ENTER to go back" : "Hold ENTER to cancel", 4, 117);
+  g.drawString(done ? "Any key to go back" : "Hold ENTER to cancel", 4, 117);
 }
 
 }  // namespace ui

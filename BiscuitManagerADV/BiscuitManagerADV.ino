@@ -1,16 +1,18 @@
 // A stand-in for the phone app: connects to the Biscuit bridge over Bluetooth,
 // adds the position from the Cap LoRa-1262's GPS and saves WiGLE files to the
-// SD card. Later it can send them to WDGWars and WiGLE over WiFi.
+// SD card. At home it sends them to WDGWars and WiGLE over WiFi by itself.
 // Board: M5Stack Cardputer ADV. Listens only: it never transmits on LoRa.
 //
 // Unofficial. Not made or endorsed by Biscuit Shop or M5Stack.
 // MIT License, no warranty. Scan only where you are allowed to.
+#include <DNSServer.h>
 #include <M5Cardputer.h>
 #include <NetworkClientSecure.h>
 #include <NimBLEDevice.h>
 #include <Preferences.h>
 #include <SD.h>
 #include <SPI.h>
+#include <WebServer.h>
 #include <WiFi.h>
 #include <algorithm>
 #include <atomic>
@@ -19,7 +21,7 @@
 #include "ManagerCore.h"
 #include "Screens.h"
 
-static const char* VERSION = "0.1.1";
+static const char* VERSION = "0.2.0";
 static const char* SVC_UUID = "4fafc201-1fb5-459e-8fcc-c5c9c331914b";
 static const char* CMD_UUID = "beb5483e-36e1-4688-b7f5-ea07361b26a8";
 static const char* RSP_UUID = "beb5483e-36e1-4688-b7f5-ea07361b26a9";
@@ -30,6 +32,10 @@ static const char* DIR = "/biscuit";
 static const char* CONFIG = "/biscuit/config.txt";
 static const char* SENT = "/biscuit/uploaded.txt";
 static const uint32_t FILE_MAX = 5000000;  // start a new file here, uploads stay manageable
+
+// Uploads and setup run after a restart, without Bluetooth, to leave memory for WiFi.
+enum Mode : uint8_t { DRIVE, UPLOAD, UPLOAD_AUTO, SETUP };
+static const double HOME_METRES = 200;
 
 static Preferences prefs;
 static M5Canvas canvas(&M5Cardputer.Display);
@@ -166,6 +172,51 @@ static bool sdOk = false;
 static File log_;
 static uint32_t logBytes = 0, saved = 0;
 
+static const char* const KEYS[] = {"ssid", "pass", "wdg_key", "wigle_name", "wigle_token"};
+static std::string saved_(const char* key) { return prefs.isKey(key) ? std::string(prefs.getString(key).c_str()) : std::string(); }
+static bool wantsWdg() { return !saved_("wdg_key").empty(); }
+static bool wantsWigle() { return !saved_("wigle_name").empty() && !saved_("wigle_token").empty(); }
+static bool uploadReady() { return !saved_("ssid").empty() && (wantsWdg() || wantsWigle()); }
+
+static std::vector<std::string> readLines(const char* path) {
+  std::vector<std::string> v;
+  if (!SD.exists(path)) return v;
+  File f = SD.open(path);
+  while (f && f.available()) { String s = f.readStringUntil('\n'); s.trim(); v.emplace_back(s.c_str()); }
+  if (f) f.close();
+  return v;
+}
+
+// Moves anything filled in on the card into the Cardputer's own memory.
+static void importConfig() {
+  bool any = false;
+  for (const std::string& l : readLines(CONFIG)) {
+    std::string k, v;
+    if (!mc::setting(l, k, v)) continue;
+    for (const char* key : KEYS) if (k == key && prefs.putString(key, v.c_str())) any = true;
+  }
+  if (any) { SD.remove(CONFIG); Serial.println("Settings moved off the card"); }  // an empty one is made at the next mount
+}
+
+// Finished drives that at least one service has not had yet.
+static std::vector<std::string> unsentFiles(const char* id) {
+  std::vector<std::string> v;
+  const std::vector<std::string> done = readLines(SENT);
+  File dir = SD.open(DIR);
+  while (File f = dir ? dir.openNextFile() : File()) {
+    const std::string n = f.name(), base = n.substr(n.rfind('/') + 1);  // npos + 1 is 0
+    const bool drive = base.compare(0, 6, "drive_") == 0 && base.size() > 4 && base.compare(base.size() - 4, 4, ".csv") == 0 && f.size() > 400;
+    f.close();
+    if (drive && std::find(done.begin(), done.end(), std::string(id) + " " + base) == done.end()) v.push_back(base);
+  }
+  std::sort(v.begin(), v.end());
+  return v;
+}
+static int countUnsent() {
+  const size_t a = wantsWdg() ? unsentFiles("wdg").size() : 0, b = wantsWigle() ? unsentFiles("wigle").size() : 0;
+  return (int)std::max(a, b);
+}
+
 static bool mountSd() {
   pinMode(LORA_CS, OUTPUT);
   digitalWrite(LORA_CS, HIGH);
@@ -178,8 +229,9 @@ static bool mountSd() {
     File f = SD.open(CONFIG, FILE_WRITE);
     if (f) {
       f.print("# Biscuit Manager ADV: only needed for uploads.\n"
-              "# Fill in what you use and leave the rest empty.\n"
-              "# Anyone holding this card can read these, so keep it safe.\n"
+              "# Easier: press S on the Cardputer and use your phone.\n"
+              "# Or fill in what you use here. It is moved into the Cardputer\n"
+              "# the next time it starts, and removed from this card.\n"
               "ssid=\npass=\n"
               "# From your profile page on wdgwars.pl\nwdg_key=\n"
               "# From wigle.net/account: API Name and API Token\nwigle_name=\nwigle_token=\n");
@@ -212,10 +264,28 @@ static bool openLog(const mc::Fix& f) {
 static mc::Nmea gps;
 static mc::Seen seen;
 static uint32_t wifiCount = 0, bleCount = 0, driveStart = 0, driveEnd = 0, noteUntil = 0, confirmUntil = 0;
+static uint32_t bridgeAt = 0, busyAt = 0;  // last time with the bridge, last time anything was pressed or stopped
+static double homeLat = 0, homeLon = 0;
+static bool homeKnown = false, uploadSet = false, holdUpload = false, holdStart = false;
+static int toSend = 0;
 static bool picking = false, autoStart = false;
 static char note[48] = "";
 
 static void say(const char* s, uint32_t ms = 4000) { snprintf(note, sizeof(note), "%s", s); noteUntil = millis() + ms; }
+
+static bool atHome() {
+  return homeKnown && gps.fix.at && mc::metres(gps.fix.lat, gps.fix.lon, homeLat, homeLon) < HOME_METRES;
+}
+
+static void restartInto(Mode m) {
+  closeLog();
+  prefs.putUChar("mode", m);
+  // Where we are now becomes "home" if the WiFi can be joined from here.
+  if (gps.fix.at && millis() - gps.fix.at < 600000) { prefs.putDouble("nearLat", gps.fix.lat); prefs.putDouble("nearLon", gps.fix.lon); }
+  else { prefs.remove("nearLat"); prefs.remove("nearLon"); }
+  delay(100);
+  ESP.restart();
+}
 
 static void startDrive() {
   if (!sdOk) { say("Put in an SD card first"); return; }
@@ -224,6 +294,7 @@ static void startDrive() {
   wifiCount = bleCount = saved = 0;
   driveStart = driveEnd = millis();
   acked = -1;
+  bridgeAt = millis();
   driving = true;
 }
 static void stopDrive() {
@@ -232,6 +303,10 @@ static void stopDrive() {
   char t[48];
   snprintf(t, sizeof(t), "Saved %lu rows", (unsigned long)saved);
   say(t);
+  busyAt = millis();
+  if (sdOk) toSend = countUnsent();
+  holdUpload = false;  // a new drive earns new tries
+  prefs.putUChar("fails", 0);
 }
 
 static void onRecord(const mc::Record& r) {
@@ -309,7 +384,10 @@ static void onKey(char c, bool enter) {
   static const uint8_t levels[] = {110, 40, 8, 0};
   static uint8_t level = 0;
   const uint32_t t = millis();
+  const bool counting = !driving && !holdUpload && uploadSet && toSend && atHome();
+  busyAt = t;
   if (level == 3) { level = 0; M5Cardputer.Display.setBrightness(levels[0]); return; }  // any key wakes a dark screen
+  if (counting && !picking) { holdUpload = true; say("Upload cancelled. U sends later"); return; }
   if (c == 'b') { level = (uint8_t)((level + 1) % 4); M5Cardputer.Display.setBrightness(levels[level]); return; }
   if (picking) {
     if (c >= '1' && c <= '3' && (size_t)(c - '1') < choiceAddrs.size()) pair(choiceAddrs[c - '1']);
@@ -332,10 +410,10 @@ static void onKey(char c, bool enter) {
     say(autoStart ? "Will start by itself when ready" : "Will wait for ENTER");
   } else if (c == 'u') {
     if (!sdOk) { say("Put in an SD card first"); return; }
-    prefs.putBool("upload", true);  // restarts without Bluetooth, to leave memory for WiFi
-    closeLog();
-    delay(100);
-    ESP.restart();
+    if (!uploadSet) { say("Press S to set up uploads first"); return; }
+    restartInto(UPLOAD);
+  } else if (c == 's') {
+    restartInto(SETUP);
   }
 }
 
@@ -432,57 +510,34 @@ static std::string base64(const std::string& s) {
   return r;
 }
 
-static std::vector<std::string> readLines(const char* path) {
-  std::vector<std::string> v;
-  File f = SD.open(path);
-  while (f && f.available()) { String s = f.readStringUntil('\n'); s.trim(); v.emplace_back(s.c_str()); }
-  if (f) f.close();
-  return v;
-}
-
-static void uploadAll() {
-  if (!mountSd()) { tell("No SD card"); return; }
-  std::string ssid, pass, wdg, name, token;
-  for (const std::string& l : readLines(CONFIG)) {
-    std::string k, v;
-    if (!mc::setting(l, k, v)) continue;
-    if (k == "ssid") ssid = v; else if (k == "pass") pass = v; else if (k == "wdg_key") wdg = v;
-    else if (k == "wigle_name") name = v; else if (k == "wigle_token") token = v;
-  }
-  if (ssid.empty() || (wdg.empty() && (name.empty() || token.empty()))) {
-    tell("Fill in biscuit/config.txt on the card:");
-    tell("WiFi name, password and a WDGWars key");
-    return;
-  }
-  std::vector<std::string> files;
-  File dir = SD.open(DIR);
-  while (File f = dir ? dir.openNextFile() : File()) {
-    const std::string n = f.name();
-    const std::string base = n.substr(n.rfind('/') + 1);  // npos + 1 is 0
-    if (base.compare(0, 6, "drive_") == 0 && base.size() > 4 && base.compare(base.size() - 4, 4, ".csv") == 0 && f.size() > 400) files.push_back(base);
-    f.close();
-  }
-  std::sort(files.begin(), files.end());
-  const std::vector<std::string> done = readLines(SENT);
+// True when nothing went wrong, also when there was nothing to send.
+static bool uploadAll() {
+  if (!mountSd()) { tell("No SD card"); return false; }
+  importConfig();
+  const std::string ssid = saved_("ssid"), pass = saved_("pass"), wdg = saved_("wdg_key"), name = saved_("wigle_name"), token = saved_("wigle_token");
+  if (!uploadReady()) { tell("Press S to set up uploads first"); return false; }
   tell("Joining " + ssid);
   WiFi.mode(WIFI_STA);
   WiFi.begin(ssid.c_str(), pass.c_str());
   for (uint32_t t = millis(); WiFi.status() != WL_CONNECTED;) {
-    if (cancelled()) return;
-    if (millis() - t > 25000) { tell("Could not join. Check name and password"); return; }
+    if (cancelled()) return false;
+    if (millis() - t > 25000) { tell("Could not join. S sets it up again"); return false; }
     delay(100);
+  }
+  if (prefs.isKey("nearLat")) {
+    prefs.putDouble("homeLat", prefs.getDouble("nearLat"));
+    prefs.putDouble("homeLon", prefs.getDouble("nearLon"));
   }
   configTime(0, 0, "pool.ntp.org", "time.google.com");  // certificates need the date
   for (uint32_t t = millis(); time(nullptr) < 1700000000;) {
-    if (cancelled()) return;
-    if (millis() - t > 20000) { tell("Could not get the time"); return; }
+    if (cancelled()) return false;
+    if (millis() - t > 20000) { tell("Could not get the time"); return false; }
     delay(100);
   }
   int sent = 0, failed = 0;
   auto service = [&](const char* id, const char* label, const char* host, const char* path, const std::string& auth) {
-    for (const std::string& f : files) {
+    for (const std::string& f : unsentFiles(id)) {
       const std::string key = std::string(id) + " " + f;
-      if (std::find(done.begin(), done.end(), key) != done.end()) continue;
       tell(std::string(label) + ": " + f.substr(6, 13), 0);
       std::string body;
       const int code = post(host, path, auth, std::string(DIR) + "/" + f, body);
@@ -509,8 +564,90 @@ static void uploadAll() {
     go = service("wigle", "WiGLE", "api.wigle.net", "/api/v2/file/upload", "Authorization: Basic " + base64(name + ":" + token));
   WiFi.disconnect(true);
   if (!go) tell("Cancelled");
-  else if (!sent && !failed) tell("Nothing new to upload");
+  else if (!sent && !failed) tell("WiFi works. Nothing new to send");
   else tell("Uploads done: " + std::to_string(sent) + (failed ? ", some failed" : ""));
+  return go && !failed;
+}
+
+// ----------------------------------------------------------------- setup ----
+// A small web page on the Cardputer's own WiFi, for typing on a phone.
+static void setupPage() {
+  tell("Looking for WiFi networks...");
+  WiFi.mode(WIFI_STA);
+  std::vector<std::string> names;
+  const int n = WiFi.scanNetworks();
+  for (int i = 0; i < n && names.size() < 20; ++i) {
+    const std::string s = WiFi.SSID(i).c_str();
+    if (!s.empty() && std::find(names.begin(), names.end(), s) == names.end()) names.push_back(s);
+  }
+  WiFi.scanDelete();
+  char ssid[24], pass[12];
+  snprintf(ssid, sizeof(ssid), "Biscuit-%04X", (unsigned)(esp_random() & 0xFFFF));
+  snprintf(pass, sizeof(pass), "%08lu", (unsigned long)(esp_random() % 100000000));
+  WiFi.mode(WIFI_AP);
+  WiFi.softAP(ssid, pass, 1, 0, 1);  // one phone at a time
+  delay(200);
+  static DNSServer dns;
+  static WebServer web(80);
+  dns.start(53, "*", WiFi.softAPIP());  // makes phones open the page by themselves
+  static bool finished = false;
+  static std::string page;
+  auto have = [](const char* k) { return saved_(k).empty() ? "" : "saved, leave empty to keep"; };
+  page = "<!doctype html><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'><title>Biscuit setup</title>"
+         "<style>body{font:17px system-ui;margin:0 auto;max-width:430px;padding:20px;background:#0b1416;color:#eaf4f2}label{display:block;margin:16px 0 5px}"
+         "input,select{font:16px system-ui;width:100%;box-sizing:border-box;padding:12px;border-radius:9px;border:1px solid #3b5157;background:#152327;color:#fff}"
+         "button{font:600 17px system-ui;width:100%;padding:14px;margin-top:22px;border:0;border-radius:9px;background:#4fe0a0;color:#0b1416}"
+         ".x{background:#3b2526;color:#ff9b91}small{color:#9fb3b8}</style><h2>Biscuit manager setup</h2>"
+         "<form method=post action=/save><label>Home WiFi <small>(2.4 GHz only)</small></label><select name=ssid><option value=''>";
+  page += saved_("ssid").empty() ? "Choose your network" : "Keep " + mc::html(saved_("ssid"));
+  page += "</option>";
+  for (const std::string& s : names) page += "<option value=\"" + mc::html(s) + "\">" + mc::html(s) + "</option>";
+  page += "</select><label>Or type its name</label><input name=other maxlength=32 autocapitalize=off autocorrect=off autocomplete=off>";
+  auto input = [&](const char* label, const char* key, int max) {
+    page += std::string("<label>") + label + "</label><input type=password autocomplete=off name=" + key + " maxlength=" + std::to_string(max) +
+            " placeholder='" + have(key) + "'>";
+  };
+  input("WiFi password", "pass", 63);
+  input("WDGWars API key <small>from your profile page</small>", "wdg_key", 128);
+  input("WiGLE API name <small>optional</small>", "wigle_name", 128);
+  input("WiGLE API token <small>optional</small>", "wigle_token", 128);
+  page += "<button>Save and test</button></form><form method=post action=/forget><button class=x>Forget everything saved</button></form>"
+          "<p><small>Kept in the Cardputer's memory, not on the SD card. Not encrypted, so forget it before lending it out.</small></p>";
+  web.on("/", HTTP_GET, [] { web.sendHeader("Cache-Control", "no-store"); web.send(200, "text/html", page.c_str()); });
+  web.on("/save", HTTP_POST, [] {
+    String s = web.arg("other").length() ? web.arg("other") : web.arg("ssid");
+    if (s.length()) { prefs.putString("ssid", s); prefs.putString("pass", web.arg("pass")); }  // a new network may have no password
+    else if (web.arg("pass").length()) prefs.putString("pass", web.arg("pass"));
+    for (const char* k : {"wdg_key", "wigle_name", "wigle_token"}) { String v = web.arg(k); v.trim(); if (v.length()) prefs.putString(k, v); }
+    web.send(200, "text/html", "<meta name=viewport content='width=device-width'><body style='font:18px system-ui;padding:20px'><h2>Saved</h2>Look at the Cardputer: it is trying the WiFi now.");
+    prefs.putUChar("mode", UPLOAD);
+    prefs.putUChar("fails", 0);
+    finished = true;
+  });
+  web.on("/forget", HTTP_POST, [] {
+    for (const char* k : KEYS) prefs.remove(k);
+    for (const char* k : {"homeLat", "homeLon", "nearLat", "nearLon"}) prefs.remove(k);
+    web.send(200, "text/html", "<meta name=viewport content='width=device-width'><body style='font:18px system-ui;padding:20px'><h2>Forgotten</h2>");
+    finished = true;
+  });
+  web.onNotFound([] { web.sendHeader("Location", "http://192.168.4.1/"); web.send(302, "text/plain", ""); });
+  web.begin();
+  char qr[80];
+  snprintf(qr, sizeof(qr), "WIFI:T:WPA;S:%s;P:%s;;", ssid, pass);
+  ui::setup(canvas, ssid, pass, qr);
+  canvas.pushSprite(0, 0);
+  const uint32_t from = millis();
+  uint32_t doneAt = 0;
+  while (millis() - from < 900000) {
+    dns.processNextRequest();
+    web.handleClient();
+    if (finished && !doneAt) doneAt = millis();
+    if (doneAt && millis() - doneAt > 1500) break;  // time for the phone to get the answer
+    if (cancelled()) break;
+    delay(2);
+  }
+  WiFi.softAPdisconnect(true);
+  ESP.restart();
 }
 
 // ------------------------------------------------------------------ main ----
@@ -525,23 +662,38 @@ void setup() {
   if (!canvas.createSprite(240, 135)) Serial.println("No memory for the screen");
   prefs.begin("bmanager");
 
-  if (prefs.getBool("upload", false)) {
-    prefs.putBool("upload", false);  // first, so a failure cannot repeat for ever
-    uploadAll();
+  const uint8_t mode = prefs.getUChar("mode", DRIVE);
+  if (mode != DRIVE) prefs.putUChar("mode", DRIVE);  // first, so a failure cannot repeat for ever
+  if (mode == SETUP) setupPage();
+  if (mode == UPLOAD || mode == UPLOAD_AUTO) {
+    const bool ok = uploadAll();
+    const uint8_t fails = prefs.getUChar("fails", 0);
+    prefs.putUChar("fails", ok ? 0 : (uint8_t)(fails < 250 ? fails + 1 : fails));
+    prefs.putBool("stay", true);  // no auto start until we have left home
     show(-1, true);
     delay(300);
+    const uint32_t from = millis();
     for (;;) {
       M5Cardputer.update();
       if (M5Cardputer.Keyboard.isChange() && M5Cardputer.Keyboard.isPressed()) ESP.restart();
+      if (mode == UPLOAD_AUTO && millis() - from > 8000) ESP.restart();
       delay(20);
     }
   }
+  holdStart = prefs.getBool("stay", false);
+  if (holdStart) prefs.putBool("stay", false);
 
   autoStart = prefs.getBool("auto", false);
   target = prefs.getULong64("bridge", 0);
   targetType = prefs.getUChar("type", 0);
   picking = !target;
-  mountSd();
+  if (mountSd()) importConfig();
+  uploadSet = uploadReady();
+  homeKnown = prefs.isKey("homeLat");
+  if (homeKnown) { homeLat = prefs.getDouble("homeLat"); homeLon = prefs.getDouble("homeLon"); }
+  if (sdOk && uploadSet) toSend = countUnsent();
+  holdUpload = prefs.getUChar("fails", 0) >= 3;  // stop trying until the next drive
+  busyAt = millis();
   Serial1.setRxBufferSize(4096);
   Serial1.begin(115200, SERIAL_8N1, GPS_RX, GPS_TX);
 
@@ -572,8 +724,24 @@ void loop() {
   if (log_ && t - flushAt > 5000) { flushAt = t; log_.flush(); }  // at most 5 seconds are lost if power goes
   if (!sdOk && t - mountAt > 5000) { mountAt = t; mountSd(); }
   if (driving) driveEnd = t;
-  if (autoStart && !autoDone && !driving && linked && sdOk && gps.usable(t)) { autoDone = true; startDrive(); }
+  if (holdStart && homeKnown && gps.usable(t) && !atHome()) holdStart = false;
+  if (autoStart && !autoDone && !holdStart && !driving && linked && sdOk && gps.usable(t)) { autoDone = true; startDrive(); }
   if (gps.sentences != sentences) { sentences = gps.sentences; talkAt = t; }
+
+  if (linked) bridgeAt = t;
+  static const uint32_t retryMs = prefs.getUChar("fails", 0) ? 600000 : 0;  // after a failure, wait 10 minutes
+  mc::AutoState a;
+  a.ready = uploadSet && sdOk && !picking && t > retryMs;
+  a.home = atHome();
+  a.driving = driving;
+  a.unsent = toSend > 0;
+  a.blocked = holdUpload;
+  a.quietMs = t - (driving ? bridgeAt : busyAt);
+  const mc::AutoStep step = mc::autoStep(a);
+  if (step == mc::AUTO_SEND) {
+    if (driving) stopDrive();
+    if (toSend) { say("Home: sending your drives"); restartInto(UPLOAD_AUTO); }
+  }
 
   if (t - drawAt > 250) {
     drawAt = t;
@@ -595,7 +763,10 @@ void loop() {
     s.ble = bleCount;
     s.saved = saved;
     s.seconds = (driveEnd - driveStart) / 1000;
-    if (t < noteUntil) snprintf(s.note, sizeof(s.note), "%s", note);
+    s.toSend = uploadSet ? toSend : 0;
+    s.page2 = t / 5000 % 2;
+    if (step == mc::AUTO_COUNTDOWN) snprintf(s.note, sizeof(s.note), "Sending in %lu s. Any key cancels", (unsigned long)((mc::AUTO_IDLE_MS - a.quietMs) / 1000 + 1));
+    else if (t < noteUntil) snprintf(s.note, sizeof(s.note), "%s", note);
     else if (driving && !sdOk) snprintf(s.note, sizeof(s.note), "SD card problem: not saving");
     else if (driving && !s.fix) snprintf(s.note, sizeof(s.note), "Waiting for GPS: not saving yet");
     else if (driving && !s.linked) snprintf(s.note, sizeof(s.note), "Looking for the bridge");

@@ -30,9 +30,10 @@ Do not update this board from the app. Those files are for the ESP32-C5.
 The board reports itself as `Biscuit DIY` `v1.17.0`, because the app keeps reconnecting without those details.
 
 ## Cardputer ADV manager
-`BiscuitManagerADV` takes the place of the phone app on an M5Stack Cardputer ADV with the Cap LoRa-1262. It connects to the bridge (or one board), adds the GPS position and saves WiGLE 1.6 files to `biscuit/` on the SD card. **Status: new, not yet tested on hardware.**
-- Keys: ENTER start, ENTER twice stop, P pair, U upload, A start by itself, B dim.
-- Uploads to WDGWars and WiGLE need WiFi details and keys in `biscuit/config.txt`, which it creates. They are stored as plain text.
+`BiscuitManagerADV` takes the place of the phone app on an M5Stack Cardputer ADV with the Cap LoRa-1262. It connects to the bridge (or one board), adds the GPS position and saves WiGLE 1.6 files to `biscuit/` on the SD card. **Status: scanning and saving work on hardware; uploads are new.**
+- Keys: ENTER start, ENTER twice stop, P pair, U upload, S setup, A start by itself, B dim.
+- S opens a setup page on the Cardputer's own WiFi for your home WiFi, WDGWars key and optional WiGLE token. Filling in `biscuit/config.txt` works too: it is moved off the card at the next start. The details are kept in the Cardputer's memory, not encrypted.
+- Home is where it last joined that WiFi with a GPS position. Within 200 m of it, drives are sent 15 seconds after you stop, or when the bridge has been off for 90 seconds. Three failures pause this until the next drive.
 - A device is saved when new, and again when at least 6 dB stronger. Nothing is saved without a GPS fix.
 - The bridge talks to one app at a time, so close Biscuit Manager on the phone.
 - The LoRa radio is not used. Its chip select (GPIO 5) is held high because it shares the SD card's wires.

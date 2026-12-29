@@ -77,5 +77,14 @@ int main() {
   assert(setting("pass=a=b#c", k, v) && v == "a=b#c");
   assert(!setting("# ssid=x", k, v) && !setting("ssid=", k, v) && !setting("", k, v));
   assert(httpStatus("HTTP/1.1 202 Accepted\r\n") == 202 && httpStatus("junk") == 0);
+  assert(fabs(metres(28.5, -81.4, 28.501, -81.4) - 111.2) < 0.5 && fabs(metres(28.5, -81.4, 28.5, -81.401) - 97.7) < 0.5);
+  AutoState a; a.unsent = a.home = true; a.quietMs = 999999;
+  assert(autoStep(a) == AUTO_WAIT); a.ready = true; assert(autoStep(a) == AUTO_SEND);
+  a.quietMs = 1000; assert(autoStep(a) == AUTO_COUNTDOWN);
+  a.blocked = true; assert(autoStep(a) == AUTO_WAIT); a.blocked = false;
+  a.driving = true; a.quietMs = 89000; assert(autoStep(a) == AUTO_WAIT); a.quietMs = 90000; assert(autoStep(a) == AUTO_SEND);
+  a.home = false; assert(autoStep(a) == AUTO_WAIT); a.driving = false; assert(autoStep(a) == AUTO_WAIT);
+  a.home = true; a.unsent = false; assert(autoStep(a) == AUTO_WAIT);
+  assert(html("<b>\"Kurt's\" & co\n") == "&lt;b&gt;&quot;Kurt&#39;s&quot; &amp; co");
   puts("all manager tests passed");
 }

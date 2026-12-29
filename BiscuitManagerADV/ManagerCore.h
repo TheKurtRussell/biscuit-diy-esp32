@@ -241,6 +241,37 @@ inline bool setting(const std::string& line, std::string& key, std::string& valu
   return !key.empty() && !value.empty();
 }
 
+// Metres between two nearby points.
+inline double metres(double lat1, double lon1, double lat2, double lon2) {
+  const double k = 0.017453292519943295, x = (lon2 - lon1) * k * cos((lat1 + lat2) / 2 * k), y = (lat2 - lat1) * k;
+  return sqrt(x * x + y * y) * 6371000;
+}
+
+// When to send files without being asked: only at home, never during a drive
+// that is still receiving. The bridge going quiet there means the car is off.
+struct AutoState {
+  bool ready = false, home = false, driving = false, unsent = false, blocked = false;
+  uint32_t quietMs = 0;  // driving: time without the bridge. Otherwise: time since anything happened
+};
+enum AutoStep { AUTO_WAIT, AUTO_COUNTDOWN, AUTO_SEND };
+static const uint32_t AUTO_LOST_MS = 90000, AUTO_IDLE_MS = 15000;
+inline AutoStep autoStep(const AutoState& s) {
+  if (!s.ready || !s.home || s.blocked) return AUTO_WAIT;
+  if (s.driving) return s.quietMs >= AUTO_LOST_MS ? AUTO_SEND : AUTO_WAIT;
+  if (!s.unsent) return AUTO_WAIT;
+  return s.quietMs >= AUTO_IDLE_MS ? AUTO_SEND : AUTO_COUNTDOWN;
+}
+
+// Network names come from strangers, so make them harmless inside a web page.
+inline std::string html(const std::string& s) {
+  std::string r;
+  for (char c : s) {
+    if (c == '&') r += "&amp;"; else if (c == '<') r += "&lt;"; else if (c == '>') r += "&gt;";
+    else if (c == '"') r += "&quot;"; else if (c == '\'') r += "&#39;"; else if ((uint8_t)c >= 0x20) r += c;
+  }
+  return r;
+}
+
 // Status number from "HTTP/1.1 202 Accepted", or 0.
 inline int httpStatus(const std::string& response) {
   return response.compare(0, 7, "HTTP/1.") == 0 && response.size() > 12 ? atoi(response.c_str() + 9) : 0;
