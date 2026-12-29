@@ -62,6 +62,17 @@
 </esp-web-install-button>
 <p><small>Manager version 0.1.1</small></p>
 
+<h1>Tab5 manager</h1>
+<p><b>Only for a Tab5 that already runs SquachWatch.</b> Takes the place of the phone app: connects to the bridge, adds the position from a GPS on Port A, saves WiGLE files to the SD card and shows the drive live on an offline map. It goes in the second app slot, in place of Tab5 check. SquachWatch and its settings stay.</p>
+<esp-web-install-button manifest="manifest-tab5-manager.json">
+  <button slot="activate">Connect and install Tab5 manager</button>
+  <p slot="unsupported">Open this page in Chrome or Edge on a computer.</p>
+</esp-web-install-button>
+<p><b>Leave "Erase device" unticked.</b> Erasing removes SquachWatch.</p>
+<p><b>Map:</b> <a href="https://github.com/TheKurtRussell/biscuit-diy-esp32/releases/download/map-florida/map.pmtiles">download the Florida map</a> (616 MB) and copy it into the <b>biscuit</b> folder on the SD card. Keep the name <b>map.pmtiles</b>. Map data &copy; OpenStreetMap contributors.</p>
+<p>To go back: Menu, then <b>Back to SquachWatch</b>.</p>
+<p><small>Tab5 manager version 0.1.0</small></p>
+
 <h1>Tab5 check</h1>
 <p><b>Only for a Tab5 that already runs SquachWatch.</b> Tests the radio chip, Bluetooth, the bridge, a GPS on Port A, the SD card and the battery. It goes in the Tab5's second app slot, so SquachWatch and its settings stay. It does not update the radio chip or change charging settings.</p>
 <esp-web-install-button manifest="manifest-tab5-check.json">

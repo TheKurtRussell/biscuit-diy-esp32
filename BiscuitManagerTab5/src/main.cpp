@@ -37,6 +37,8 @@ static const size_t POINTS_MAX = 120000;
 static const int I2C = 1;
 static const uint8_t EXP2 = 0x44, EXP_OUT = 0x05, WLAN_POWER = 1, POWER_CHIP = 0x41;
 
+SET_LOOP_TASK_STACK_SIZE(20 * 1024);
+
 static M5GFX lcd;
 static M5Canvas mapCanvas(&lcd), sideCanvas(&lcd);
 static Preferences prefs;
@@ -592,6 +594,11 @@ static void setZoom(int z) {
   mapChanged = true;
 }
 
+static void keepBridge() {  // leaving the list without picking: the old one stays
+  targetType = prefs.getUChar("type", 0);
+  target = prefs.getULong64("bridge", 0);
+}
+
 static void tapPage(int x, int y) {
   int hit = -1;
   for (int i = 0; i < 6; ++i) if (ui::row(i).has(x, y) && y >= ui::row(i).y && y < ui::row(i).y + ui::row(i).h) hit = i;
@@ -606,8 +613,7 @@ static void tapPage(int x, int y) {
       say("Paired. Connecting...");
       page = MAP_PAGE;
     } else if (hit == (int)std::max<size_t>(choices.size(), 1)) {
-      target = prefs.getULong64("bridge", 0);  // keep the old one
-      targetType = prefs.getUChar("type", 0);
+      keepBridge();
       page = MAP_PAGE;
     }
     return;
@@ -638,7 +644,10 @@ static void tap(int x, int y) {
     if (!driving) { page = MAP_PAGE; startDrive(); }
     else if (t < confirmUntil) { confirmUntil = 0; stopDrive(); }
     else confirmUntil = t + 3000;
-  } else if (ui::MENU.has(x, y)) page = page == MAP_PAGE ? MENU_PAGE : MAP_PAGE;
+  } else if (ui::MENU.has(x, y)) {
+    if (page == PAIR_PAGE) keepBridge();
+    page = page == MAP_PAGE ? MENU_PAGE : MAP_PAGE;
+  }
   else if (x >= ui::MAP_W) return;
   else if (page != MAP_PAGE) tapPage(x, y);
   else if (ui::ZOOM_IN.has(x, y)) setZoom(view.zoom + 1);
