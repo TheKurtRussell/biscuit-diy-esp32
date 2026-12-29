@@ -1,0 +1,20 @@
+{
+  "name": "Biscuit manager for Tab5 (keeps SquachWatch)",
+  "version": "0.1.0",
+  "new_install_prompt_erase": true,
+  "builds": [
+    {
+      "chipFamily": "ESP32-P4",
+      "parts": [
+        {
+          "path": "tab5manager/start-slot2.bin",
+          "offset": 57344
+        },
+        {
+          "path": "tab5manager/firmware.bin",
+          "offset": 6356992
+        }
+      ]
+    }
+  ]
+}

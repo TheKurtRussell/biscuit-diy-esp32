@@ -143,9 +143,36 @@ jobs:
         with:
           name: tab5check
           path: tab5check
+  tab5manager:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Test the manager and map code
+        run: |
+          g++ -std=c++17 -Wall test/test_manager.cpp -o /tmp/t && /tmp/t
+          g++ -std=c++17 -Wall -fsanitize=address,undefined test/test_map.cpp -lz -o /tmp/m
+          curl -sfL -o /tmp/orl.pmtiles https://github.com/${{ github.repository }}/releases/download/map-florida/sample-orlando.pmtiles
+          /tmp/m /tmp/orl.pmtiles
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Install PlatformIO
+        run: pip install platformio==6.2.0
+      - name: Compile
+        run: pio run -d BiscuitManagerTab5
+      - name: Collect web flasher files
+        run: |
+          mkdir tab5manager
+          cp BiscuitManagerTab5/.pio/build/manager/firmware.bin tab5manager/
+          python3 BiscuitCheckTab5/make_slot2.py tab5manager/start-slot2.bin
+          python3 BiscuitCheckTab5/check_image.py tab5manager/firmware.bin
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tab5manager
+          path: tab5manager
   # Free GitHub accounts can only publish a page from a public repo.
   publish:
-    needs: [build, oled, bridge, manager, tab5check]
+    needs: [build, oled, bridge, manager, tab5check, tab5manager]
     if: ${{ !github.event.repository.private && github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-latest
     permissions:
@@ -178,6 +205,10 @@ jobs:
         with:
           name: tab5check
           path: site/tab5check
+      - uses: actions/download-artifact@v4
+        with:
+          name: tab5manager
+          path: site/tab5manager
       - uses: actions/upload-pages-artifact@v3
         with:
           path: site

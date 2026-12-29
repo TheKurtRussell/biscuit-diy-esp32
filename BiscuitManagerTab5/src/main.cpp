@@ -1,0 +1,786 @@
+// A stand-in for the phone app on the M5Stack Tab5: connects to the Biscuit
+// bridge over Bluetooth, adds the position from a GPS on Port A, saves WiGLE
+// files to the SD card and shows it all live on an offline map.
+//
+// It never updates the radio chip (ESP32-C6) and never changes a charging
+// setting. SquachWatch stays in the first app slot.
+//
+// Unofficial. Not made or endorsed by Biscuit Shop, M5Stack or SquachWatch.
+// MIT License, no warranty. Scan only where you are allowed to.
+#include <Arduino.h>
+#include <M5GFX.h>
+#include <NimBLEDevice.h>
+#include <Preferences.h>
+#include <SD.h>
+#include <SPI.h>
+#include <algorithm>
+#include <atomic>
+#include <esp32-hal-hosted.h>
+#include <esp_cache.h>
+#include <esp_ota_ops.h>
+#include <lgfx/v1/platforms/esp32p4/Panel_DSI.hpp>
+#include <miniz.h>
+#include <vector>
+#include "ManagerCore.h"
+#include "Views.h"
+
+static const char* VERSION = "0.1.0";
+static const char* SVC_UUID = "4fafc201-1fb5-459e-8fcc-c5c9c331914b";
+static const char* CMD_UUID = "beb5483e-36e1-4688-b7f5-ea07361b26a8";
+static const char* RSP_UUID = "beb5483e-36e1-4688-b7f5-ea07361b26a9";
+static const char* DIR = "/biscuit";
+static const char* MAP = "/biscuit/map.pmtiles";
+static const uint32_t FILE_MAX = 5000000;  // start a new file here, uploads stay manageable
+static const size_t POINTS_MAX = 120000;
+
+// The Tab5's internal I2C bus, opened by M5GFX. Only loop() uses it.
+static const int I2C = 1;
+static const uint8_t EXP2 = 0x44, EXP_OUT = 0x05, WLAN_POWER = 1, POWER_CHIP = 0x41;
+
+static M5GFX lcd;
+static M5Canvas mapCanvas(&lcd), sideCanvas(&lcd);
+static Preferences prefs;
+
+static char note[64] = "";
+static uint32_t noteUntil = 0;
+static void say(const char* s, uint32_t ms = 4000) { snprintf(note, sizeof(note), "%s", s); noteUntil = millis() + ms; }
+
+// ------------------------------------------------------------- Bluetooth ----
+struct Line { uint8_t len; char s[240]; };
+struct Found { uint64_t addr; uint8_t type; int rssi; uint32_t at; };
+static QueueHandle_t lines;
+static portMUX_TYPE foundLock = portMUX_INITIALIZER_UNLOCKED;
+static Found found[8] = {};
+static std::atomic<uint64_t> target{0};
+static std::atomic<uint8_t> targetType{0};
+static std::atomic<bool> linked{false}, driving{false}, timeAsked{false};
+static std::atomic<int> acked{-1}, radio{0};  // acked: 1 scanning, 0 stopped. radio: 1 on, -1 failed
+static std::atomic<uint32_t> lastLine{0}, lostLines{0};
+static char timeReply[48] = "";  // guarded by foundLock
+static NimBLEClient* client = nullptr;
+static NimBLERemoteCharacteristic* cmdChr = nullptr;
+static mc::LineBuffer incoming;
+
+class ClientEvents : public NimBLEClientCallbacks {
+  void onDisconnect(NimBLEClient*, int reason) override {
+    linked = false;
+    Serial.printf("Bridge disconnected (%d)\n", reason);
+  }
+} clientEvents;
+
+static void onNotify(NimBLERemoteCharacteristic*, uint8_t* d, size_t n, bool) {
+  incoming.add(d, n, [](const char* s, size_t len) {
+    static Line l;  // only the Bluetooth task runs this
+    l.len = (uint8_t)len;
+    memcpy(l.s, s, len + 1);
+    if (xQueueSend(lines, &l, 0) != pdTRUE) ++lostLines;
+  });
+}
+
+static void scanForBridges() {
+  NimBLEScan* scan = NimBLEDevice::getScan();
+  NimBLEScanResults r = scan->getResults(1500, false);
+  const NimBLEUUID svc(SVC_UUID);
+  for (int i = 0; i < r.getCount(); ++i) {
+    const NimBLEAdvertisedDevice* d = r.getDevice(i);
+    if (!d->isAdvertisingService(svc)) continue;
+    const uint64_t a = (uint64_t)d->getAddress();
+    const Found f = {a, d->getAddress().getType(), d->getRSSI(), millis()};
+    portENTER_CRITICAL(&foundLock);
+    int spot = 0;
+    for (int k = 0; k < 8; ++k) {
+      if (found[k].addr == a) { spot = k; break; }
+      if (found[k].at < found[spot].at) spot = k;
+    }
+    found[spot] = f;
+    portEXIT_CRITICAL(&foundLock);
+  }
+  scan->clearResults();
+}
+
+static bool targetInRange() {
+  bool yes = false;
+  const uint32_t t = millis();
+  portENTER_CRITICAL(&foundLock);
+  for (const Found& f : found) yes |= f.addr && f.addr == target && t - f.at < 3000;
+  portEXIT_CRITICAL(&foundLock);
+  return yes;
+}
+
+static bool connectBridge() {
+  if (!client) {
+    client = NimBLEDevice::createClient();
+    client->setClientCallbacks(&clientEvents, false);
+    client->setConnectionParams(24, 40, 0, 400);
+    client->setConnectTimeout(5000);
+  }
+  incoming.clear();
+  acked = -1;
+  if (!client->connect(NimBLEAddress(target.load(), targetType.load()))) {
+    Serial.printf("Connect failed (%d)\n", client->getLastError());
+    return false;
+  }
+  NimBLERemoteService* svc = client->getService(SVC_UUID);
+  NimBLERemoteCharacteristic* rsp = svc ? svc->getCharacteristic(RSP_UUID) : nullptr;
+  cmdChr = svc ? svc->getCharacteristic(CMD_UUID) : nullptr;
+  if (!rsp || !cmdChr || !rsp->subscribe(true, onNotify)) {
+    Serial.println("Connected, but it did not answer like a Biscuit");
+    client->disconnect();
+    return false;
+  }
+  lastLine = millis();
+  linked = true;
+  Serial.printf("Bridge connected, packet size %u\n", client->getMTU());
+  return true;
+}
+
+static void send(const char* s) {
+  // Without a reply, so a dying link cannot hang this task. Repeated until confirmed.
+  if (linked && cmdChr) cmdChr->writeValue((const uint8_t*)s, strlen(s), false);
+}
+
+static void bleTask(void*) {
+  if (!hostedInitBLE() && (delay(3000), !hostedInitBLE())) {  // the link can need a second try
+    radio = -1;
+    Serial.println("The radio chip did not start Bluetooth");
+    vTaskDelete(nullptr);
+  }
+  NimBLEDevice::init("");
+  NimBLEDevice::setMTU(517);
+  NimBLEScan* scan = NimBLEDevice::getScan();
+  scan->setActiveScan(false);
+  scan->setInterval(100);
+  scan->setWindow(80);
+  scan->setMaxResults(100);
+  radio = 1;
+  uint32_t sentAt = 0;
+  uint64_t on = 0;  // the address now connected
+  for (;;) {
+    if (!linked) {
+      if (client && client->isConnected()) client->disconnect();
+      scanForBridges();
+      if (target && targetInRange()) {
+        on = target;
+        if (connectBridge()) sentAt = 0;
+        else delay(500);
+      }
+      continue;
+    }
+    if (!client->isConnected()) { linked = false; continue; }
+    if (on != target) { client->disconnect(); delay(300); linked = false; continue; }
+    const uint32_t t = millis();
+    const int want = driving ? 1 : 0;
+    if (driving && t - lastLine > 60000) { lastLine = t; acked = -1; }  // silent for a minute: ask again
+    if (acked != want && (!sentAt || t - sentAt > 2500)) {
+      sentAt = t;
+      send(want ? "CMD:wardriveall:\n" : "CMD:stopscan:\n");
+    }
+    if (acked == want) sentAt = 0;
+    if (timeAsked) {
+      char reply[48];
+      portENTER_CRITICAL(&foundLock);
+      memcpy(reply, timeReply, sizeof(reply));
+      portEXIT_CRITICAL(&foundLock);
+      if (reply[0]) { timeAsked = false; send(reply); }
+    }
+    delay(50);
+  }
+}
+
+// --------------------------------------------------------------- SD card ----
+// The map task and loop() both use the card: every use takes cardLock.
+static SemaphoreHandle_t cardLock;
+struct Card { Card() { xSemaphoreTakeRecursive(cardLock, portMAX_DELAY); } ~Card() { xSemaphoreGiveRecursive(cardLock); } };
+static std::atomic<bool> sdOk{false}, mapOk{false}, mapTry{false};
+static File log_, mapFile;
+static uint32_t logBytes = 0, saved = 0;
+
+static bool mountSd() {
+  Card lock;
+  if (mapFile) mapFile.close();
+  mapOk = false;
+  SD.end();
+  SPI.begin(43, 39, 44, 42);  // clock, data in, data out, select
+  sdOk = (SD.begin(42, SPI, 25000000) || SD.begin(42, SPI, 4000000)) && SD.cardType() != CARD_NONE;
+  if (!sdOk) return false;
+  if (!SD.exists(DIR)) SD.mkdir(DIR);
+  mapTry = true;
+  return true;
+}
+static void closeLog() { Card lock; if (log_) { log_.flush(); log_.close(); } }
+static void sdFailed() {
+  Serial.println("SD card write failed");
+  Card lock;
+  log_.close();
+  sdOk = false;
+}
+static bool openLog(const mc::Fix& f) {
+  char path[48];
+  snprintf(path, sizeof(path), "%s/drive_%04d%02d%02d_%02d%02d%02d.csv", DIR, f.year, f.month, f.day, f.hour, f.minute, f.second);
+  log_ = SD.open(path, FILE_APPEND);
+  if (!log_) return false;
+  const std::string h = std::string("WigleWifi-1.6,appRelease=") + VERSION + ",model=Tab5,release=" + VERSION +
+      ",device=biscuit-manager-tab5,display=1280x720,board=ESP32-P4,brand=M5Stack,star=Sol,body=3,subBody=0\n"
+      "MAC,SSID,AuthMode,FirstSeen,Channel,Frequency,RSSI,CurrentLatitude,CurrentLongitude,AltitudeMeters,AccuracyMeters,RCOIs,MfgrId,Type\n";
+  logBytes = h.size();
+  Serial.printf("Saving to %s\n", path);
+  return log_.write((const uint8_t*)h.data(), h.size()) == h.size();
+}
+
+// ------------------------------------------------------------ map blocks ----
+// The map task draws blocks into a cache; loop() copies them to the screen.
+struct Slot { ui::Block b; std::vector<mp::Label> labels; uint16_t* px = nullptr; uint32_t used = 0; bool ready = false; int theme = 0; };
+struct Need { int zoom; uint32_t x, y; };
+static Slot slots[20];
+static int slotCount = 0;
+static SemaphoreHandle_t slotLock;       // guards slots, needs and theme
+static std::vector<Need> needs;
+static int theme = 0;                    // 0 night, 1 day
+static uint32_t useClock = 0;
+static std::atomic<bool> mapChanged{true};
+
+static bool readMap(void*, uint32_t at, void* d, uint32_t n) {
+  Card lock;
+  return mapFile && mapFile.seek(at) && mapFile.read((uint8_t*)d, n) == n;
+}
+static size_t unpack(void* d, size_t dn, const void* s, size_t sn) {
+  static tinfl_decompressor z;  // 11 kB, and only the map task comes here
+  tinfl_init(&z);
+  size_t in = sn, out = dn;
+  const tinfl_status r = tinfl_decompress(&z, (const mz_uint8*)s, &in, (mz_uint8*)d, (mz_uint8*)d, &out, TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF);
+  return r == TINFL_STATUS_DONE ? out : 0;
+}
+
+static void mapTask(void*) {
+  static mp::File file;
+  static mp::Painter painter;
+  std::vector<mp::Label> labels;
+  file.read = readMap;
+  file.inflate = unpack;
+  int failures = 0;
+  for (;;) {
+    if (mapTry.exchange(false)) {
+      { Card lock; if (mapFile) mapFile.close(); mapFile = SD.open(MAP); }
+      mapOk = file.open();
+      failures = 0;
+      if (mapOk) Serial.printf("Map covers %.2f %.2f to %.2f %.2f, detail %d\n", file.west, file.south, file.east, file.north, file.maxZoom);
+      else Serial.println("No usable map file on the card");
+      mapChanged = true;
+    }
+    Need todo = {-1, 0, 0};
+    int into = -1, colors = 0;
+    if (mapOk) {
+      xSemaphoreTake(slotLock, portMAX_DELAY);
+      colors = theme;
+      auto have = [&](const Need& n) {
+        for (int i = 0; i < slotCount; ++i)
+          if (slots[i].ready && slots[i].theme == colors && slots[i].b.zoom == n.zoom && slots[i].b.x == n.x && slots[i].b.y == n.y) return true;
+        return false;
+      };
+      for (const Need& n : needs) if (!have(n)) { todo = n; break; }
+      if (todo.zoom >= 0) {
+        uint32_t oldest = UINT32_MAX;
+        for (int i = 0; i < slotCount; ++i) {
+          const uint32_t u = slots[i].ready ? slots[i].used : 0;
+          if (u < oldest) { oldest = u; into = i; }
+        }
+        slots[into].ready = false;  // loop() no longer looks at it
+      }
+      xSemaphoreGive(slotLock);
+    }
+    if (todo.zoom < 0) { delay(30); continue; }
+    const uint32_t from = millis();
+    const bool ok = painter.block(file, todo.zoom, todo.x, todo.y, colors ? mp::DAY : mp::NIGHT, slots[into].px, labels);
+    if (!ok) {
+      if (++failures > 5) { mapOk = false; mapChanged = true; Serial.println("Map file cannot be read"); }
+      delay(200);
+      continue;
+    }
+    failures = 0;
+    xSemaphoreTake(slotLock, portMAX_DELAY);
+    Slot& s = slots[into];
+    s.labels.swap(labels);
+    s.b.zoom = todo.zoom; s.b.x = todo.x; s.b.y = todo.y; s.b.px = s.px; s.b.labels = &s.labels;
+    s.theme = colors;
+    s.used = ++useClock;
+    s.ready = true;
+    xSemaphoreGive(slotLock);
+    mapChanged = true;
+    static uint32_t drawn = 0;
+    if (++drawn <= 12 || drawn % 100 == 0) Serial.printf("Map block z%d took %lu ms\n", todo.zoom, (unsigned long)(millis() - from));
+    delay(1);
+  }
+}
+
+// ------------------------------------------------------------------- GPS ----
+// Listens only, so trying both wires of Port A cannot hurt anything.
+static mc::Nmea gps;
+static bool gpsTalking = false;
+static float course = -1;
+static void readGps() {
+  static const struct { int8_t rx; uint32_t baud; } ways[] = {{54, 115200}, {53, 115200}, {54, 9600}, {53, 9600}};
+  static int way = -1;
+  static uint32_t since = 0, good = 0, talked = 0, at = 0;
+  const uint32_t t = millis();
+  auto open = [&]() {
+    Serial1.end();
+    Serial1.setRxBufferSize(8192);
+    Serial1.begin(ways[way].baud, SERIAL_8N1, ways[way].rx, -1);
+    since = t;
+  };
+  if (way < 0) { way = prefs.getInt("gps", 0) & 3; open(); }
+  while (Serial1.available()) gps.feed((char)Serial1.read(), t);
+  if (gps.sentences != good) {
+    if (!good) { if (prefs.getInt("gps", 0) != way) prefs.putInt("gps", way); Serial.printf("GPS on pin %d at %u\n", ways[way].rx, (unsigned)ways[way].baud); }
+    good = gps.sentences;
+    talked = t;
+  }
+  gpsTalking = good && t - talked < 3000;
+  if (!gpsTalking && t - since > 2500 && (!good || t - talked > 8000)) { way = (way + 1) & 3; open(); }
+  if (t - at < 1000) return;
+  at = t;
+  char s[48] = "";
+  const mc::Fix& f = gps.fix;
+  if (gps.usable(t)) snprintf(s, sizeof(s), "TIME:SYNC:%04d-%02d-%02dT%02d:%02d:%02d+00:00:\n", f.year, f.month, f.day, f.hour, f.minute, f.second);
+  portENTER_CRITICAL(&foundLock);
+  memcpy(timeReply, s, sizeof(s));
+  portEXIT_CRITICAL(&foundLock);
+}
+
+// ----------------------------------------------------------------- drive ----
+static mc::Seen seen;
+static uint32_t count_[3] = {}, driveStart = 0, driveEnd = 0, confirmUntil = 0;
+static bool autoStart = false;
+static std::vector<mp::World> route;
+static ui::Point* points = nullptr;
+static size_t pointCount = 0;
+static mp::World me;
+static bool haveMe = false;
+static char feed[6][34] = {};
+static uint8_t feedType[6] = {};
+enum Page { MAP_PAGE, MENU_PAGE, PAIR_PAGE };
+static Page page = MAP_PAGE;
+
+static void savePlace() {
+  if (!gps.fix.at) return;
+  prefs.putDouble("lat", gps.fix.lat);
+  prefs.putDouble("lon", gps.fix.lon);
+}
+static void startDrive() {
+  if (!sdOk) { say("Put in an SD card first"); return; }
+  if (!target) { page = PAIR_PAGE; return; }
+  seen.clear();
+  count_[0] = count_[1] = count_[2] = saved = 0;
+  route.clear();
+  pointCount = 0;
+  memset(feed, 0, sizeof(feed));
+  driveStart = driveEnd = millis();
+  acked = -1;
+  driving = true;
+  mapChanged = true;
+}
+static void stopDrive() {
+  driving = false;
+  closeLog();
+  savePlace();
+  char t[48];
+  snprintf(t, sizeof(t), "Saved %lu rows", (unsigned long)saved);
+  say(t);
+}
+
+static void addFeed(const mc::Record& r, uint8_t type) {
+  std::string s = mp::plain(r.name.data(), r.name.size());
+  if (s.empty()) s = r.wifi ? "(hidden)" : "Bluetooth device";
+  if (!strncmp(feed[0], s.c_str(), sizeof(feed[0]) - 1)) return;
+  memmove(feed[1], feed[0], sizeof(feed[0]) * 5);
+  memmove(feedType + 1, feedType, 5);
+  snprintf(feed[0], sizeof(feed[0]), "%s", s.c_str());
+  feedType[0] = type;
+}
+
+static void onRecord(const mc::Record& r) {
+  const uint32_t t = millis();
+  if (!driving) return;
+  const uint8_t type = !r.wifi ? 2 : r.channel > 14 ? 1 : 0;
+  // Without a position it is only shown. It is saved when it is met again.
+  if (!sdOk || !gps.usable(t)) { addFeed(r, type); return; }
+  const mc::Seen::Result k = seen.check(r.mac, r.wifi, r.rssi);
+  if (k == mc::Seen::SAME) return;
+  if (k == mc::Seen::NEW) {
+    ++count_[type];
+    addFeed(r, type);
+    if (points && pointCount < POINTS_MAX) {
+      const mp::World w = mp::project(gps.fix.lat, gps.fix.lon);
+      uint32_t h = 2166136261u;
+      for (uint8_t b : r.mac) h = (h ^ b) * 16777619u;
+      const float a = (h & 1023) * (float)(2 * M_PI / 1024), d = 30 + (h >> 10 & 63) * 1.4f;
+      points[pointCount++] = {w.x, w.y, type, (int8_t)(cosf(a) * d), (int8_t)(sinf(a) * d)};
+      mapChanged = true;
+    }
+  }
+  Card lock;
+  if (log_ && logBytes > FILE_MAX) closeLog();
+  if (!log_ && !openLog(gps.fix)) { sdFailed(); return; }
+  const std::string row = mc::csvRow(r, gps.fix);
+  if (log_.write((const uint8_t*)row.data(), row.size()) != row.size()) { sdFailed(); return; }
+  logBytes += row.size();
+  ++saved;
+}
+
+static void readBridge() {
+  static Line l;
+  mc::Record r;
+  for (int i = 0; i < 60 && xQueueReceive(lines, &l, 0) == pdTRUE; ++i) {
+    lastLine = millis();
+    const std::string s(l.s, l.len);
+    if (mc::parseRecord(s, r)) onRecord(r);
+    else if (s == "RSP:wardriveall:OK") acked = 1;
+    else if (s == "RSP:stopscan:OK") acked = 0;
+    else if (s.compare(0, 13, "TIME:REQUEST:") == 0) timeAsked = true;
+  }
+}
+
+// Follows the position and draws the route behind it.
+static void track() {
+  static uint32_t last = 0;
+  static double lat = 0, lon = 0;
+  static bool gap = true;
+  const uint32_t t = millis();
+  if (!gps.usable(t)) { if (gps.fix.at && t - gps.fix.at > 10000) gap = true; return; }
+  if (gps.fix.at == last) return;
+  last = gps.fix.at;
+  me = mp::project(gps.fix.lat, gps.fix.lon);
+  haveMe = true;
+  mapChanged = true;
+  const double north = (gps.fix.lat - lat) * 111320, east = (gps.fix.lon - lon) * 111320 * cos(gps.fix.lat * M_PI / 180);
+  if (!gap && north * north + east * east < 64) return;  // moved less than 8 meters
+  if (!gap && gps.fix.kmh > 5) { course = (float)(atan2(east, north) * 180 / M_PI); if (course < 0) course += 360; }
+  if (driving && route.size() < 60000) { if (gap && !route.empty()) route.push_back({0, 0}); route.push_back(me); }
+  lat = gps.fix.lat;
+  lon = gps.fix.lon;
+  gap = false;
+}
+
+// ---------------------------------------------------------------- screen ----
+static ui::View view;
+static bool follow = true;
+static uint32_t touchedAt = 0;
+static int battery = -1;
+static bool charging = false;
+static const uint8_t LEVELS[] = {255, 150, 70, 20};
+static const char* LEVEL_NAMES[] = {"Full", "High", "Medium", "Low"};
+static int level = 1;
+static std::vector<Found> choices;
+
+// Copies a sprite onto the panel, which is wired upright: a quarter turn, in
+// small squares so that both sides stay in the processor's cache.
+static uint16_t* panel = nullptr;
+static void show(M5Canvas& c, int atX) {
+  const uint16_t* src = (const uint16_t*)c.getBuffer();
+  const int w = c.width(), h = c.height();
+  if (!panel) { c.pushSprite(atX, 0); return; }
+  static const int N = 16, LINE = 720;
+  for (int bx = 0; bx < w; bx += N)
+    for (int by = 0; by < h; by += N)
+      for (int x = bx; x < std::min(w, bx + N); ++x) {
+        uint16_t* d = panel + (size_t)(atX + x) * LINE + (LINE - 1 - by);
+        const uint16_t* s = src + (size_t)by * w + x;
+        for (int y = by; y < std::min(h, by + N); ++y, s += w) *d-- = *s;
+      }
+  esp_cache_msync(panel + (size_t)atX * LINE, (size_t)w * LINE * 2,
+                  ESP_CACHE_MSYNC_FLAG_DIR_C2M | ESP_CACHE_MSYNC_FLAG_TYPE_DATA | ESP_CACHE_MSYNC_FLAG_UNALIGNED);
+}
+
+// Which blocks the map should have ready: those in view, middle first.
+static void updateNeeds() {
+  const int64_t x0 = ui::left(view), y0 = ui::top(view);
+  struct Far { Need n; int64_t d; };
+  std::vector<Far> v;
+  const int64_t limit = 1ll << (view.zoom - 1);
+  for (int64_t y = y0 >> 9; y <= (y0 + ui::H - 1) >> 9; ++y)
+    for (int64_t x = x0 >> 9; x <= (x0 + ui::MAP_W - 1) >> 9; ++x) {
+      if (x < 0 || y < 0 || x >= limit || y >= limit) continue;
+      const int64_t dx = x * 512 + 256 - x0 - ui::MAP_W / 2, dy = y * 512 + 256 - y0 - ui::H / 2;
+      v.push_back({{view.zoom, (uint32_t)x, (uint32_t)y}, dx * dx + dy * dy});
+    }
+  std::sort(v.begin(), v.end(), [](const Far& a, const Far& b) { return a.d < b.d; });
+  needs.clear();
+  for (const Far& f : v) needs.push_back(f.n);
+}
+
+static ui::State state() {
+  const uint32_t t = millis();
+  ui::State s;
+  s.gpsTalking = gpsTalking;
+  s.fix = gps.usable(t);
+  s.sats = gps.fix.sats;
+  s.linked = linked;
+  s.sd = sdOk;
+  s.driving = driving;
+  s.confirmStop = driving && t < confirmUntil;
+  s.follow = follow;
+  s.mapFile = mapOk;
+  s.battery = battery;
+  s.charging = charging;
+  s.mph = s.fix ? (int)(gps.fix.kmh * 0.6214f + 0.5f) : 0;
+  s.wifi24 = count_[0]; s.wifi5 = count_[1]; s.ble = count_[2];
+  s.saved = saved;
+  s.seconds = (driveEnd - driveStart) / 1000;
+  memcpy(s.feed, feed, sizeof(feed));
+  memcpy(s.feedType, feedType, sizeof(feedType));
+  if (t < noteUntil) snprintf(s.note, sizeof(s.note), "%s", note);
+  else if (radio < 0) snprintf(s.note, sizeof(s.note), "Radio chip did not start. Turn the Tab5 off and on");
+  else if (driving && !s.sd) snprintf(s.note, sizeof(s.note), "SD card problem: not saving");
+  else if (driving && !s.gpsTalking) snprintf(s.note, sizeof(s.note), "No GPS found: showing networks, not saving");
+  else if (driving && !s.fix) snprintf(s.note, sizeof(s.note), "Waiting for GPS: not saving yet");
+  else if (driving && !s.linked) snprintf(s.note, sizeof(s.note), "Looking for the bridge");
+  return s;
+}
+
+static void drawMap(const ui::State& s) {
+  const mp::Pixels p = {(uint16_t*)mapCanvas.getBuffer(), ui::MAP_W, ui::H, ui::MAP_W};
+  xSemaphoreTake(slotLock, portMAX_DELAY);
+  updateNeeds();
+  const int colors = theme;
+  auto find = [&](int z, uint32_t x, uint32_t y) -> const ui::Block* {
+    for (int i = 0; i < slotCount; ++i) {
+      Slot& k = slots[i];
+      if (k.ready && k.theme == colors && k.b.zoom == z && k.b.x == x && k.b.y == y) { k.used = ++useClock; return &k.b; }
+    }
+    return nullptr;
+  };
+  ui::map(mapCanvas, p, view, colors ? mp::DAY : mp::NIGHT, find, route, points, pointCount, haveMe, me, course, s);
+  xSemaphoreGive(slotLock);
+}
+
+static const esp_partition_t* otherApp() {
+  const esp_partition_t* p = esp_partition_find_first(ESP_PARTITION_TYPE_APP, ESP_PARTITION_SUBTYPE_APP_OTA_0, nullptr);
+  esp_app_desc_t d;
+  return p && p != esp_ota_get_running_partition() && esp_ota_get_partition_description(p, &d) == ESP_OK ? p : nullptr;
+}
+
+static void drawPage() {
+  std::vector<std::pair<std::string, std::string>> rows;
+  if (page == MENU_PAGE) {
+    const uint64_t a = target;
+    rows = {{"Pair bridge", a ? NimBLEAddress(a, targetType.load()).toString() : "None"},
+            {"Start by itself", autoStart ? "On" : "Off"},
+            {"Brightness", LEVEL_NAMES[level]},
+            {"Map colors", theme ? "Day" : "Night"},
+            {"Back to SquachWatch", driving ? "Stop the drive first" : otherApp() ? "" : "Not found"},
+            {"Close", ""}};
+    ui::page(mapCanvas, "Menu", rows, (std::string("Biscuit Manager for Tab5 ") + VERSION + ". Unofficial.").c_str());
+    return;
+  }
+  Found f[8];
+  portENTER_CRITICAL(&foundLock);
+  memcpy(f, found, sizeof(f));
+  portEXIT_CRITICAL(&foundLock);
+  choices.clear();
+  for (const Found& x : f) if (x.addr && millis() - x.at < 6000) choices.push_back(x);
+  std::sort(choices.begin(), choices.end(), [](const Found& a, const Found& b) { return a.addr < b.addr; });  // rows stay put
+  if (choices.size() > 5) choices.resize(5);
+  for (const Found& x : choices) rows.push_back({NimBLEAddress(x.addr, x.type).toString(), std::to_string(x.rssi) + " dBm"});
+  if (choices.empty()) rows.push_back({"Looking for bridges...", ""});
+  rows.push_back({"Cancel", ""});
+  ui::page(mapCanvas, "Pick your bridge", rows, "Nodes show up too. The bridge has the address you used before. Close the phone app first.");
+}
+
+static void setZoom(int z) {
+  view.zoom = std::max(mp::MIN_ZOOM, std::min(mp::MAX_ZOOM, z));
+  prefs.putInt("zoom", view.zoom);
+  mapChanged = true;
+}
+
+static void tapPage(int x, int y) {
+  int hit = -1;
+  for (int i = 0; i < 6; ++i) if (ui::row(i).has(x, y) && y >= ui::row(i).y && y < ui::row(i).y + ui::row(i).h) hit = i;
+  if (hit < 0) return;
+  if (page == PAIR_PAGE) {
+    if (hit < (int)choices.size()) {
+      const Found f = choices[hit];
+      targetType = f.type;
+      target = f.addr;
+      prefs.putULong64("bridge", f.addr);
+      prefs.putUChar("type", f.type);
+      say("Paired. Connecting...");
+      page = MAP_PAGE;
+    } else if (hit == (int)std::max<size_t>(choices.size(), 1)) {
+      target = prefs.getULong64("bridge", 0);  // keep the old one
+      targetType = prefs.getUChar("type", 0);
+      page = MAP_PAGE;
+    }
+    return;
+  }
+  if (hit == 0 && !driving) { target = 0; page = PAIR_PAGE; }  // lets go of the bridge, so it can be found again
+  else if (hit == 1) { autoStart = !autoStart; prefs.putBool("auto", autoStart); }
+  else if (hit == 2) { level = (level + 1) % 4; prefs.putInt("light", level); lcd.setBrightness(LEVELS[level]); }
+  else if (hit == 3) {
+    xSemaphoreTake(slotLock, portMAX_DELAY);
+    theme = !theme;
+    xSemaphoreGive(slotLock);
+    prefs.putInt("theme", theme);
+  } else if (hit == 4 && !driving) {
+    const esp_partition_t* p = otherApp();
+    if (p && esp_ota_set_boot_partition(p) == ESP_OK) {  // checks the whole app first
+      savePlace();
+      { Card lock; if (mapFile) mapFile.close(); SD.end(); }
+      ESP.restart();
+    }
+    say("SquachWatch was not found");
+    page = MAP_PAGE;
+  } else if (hit == 5) page = MAP_PAGE;
+}
+
+static void tap(int x, int y) {
+  const uint32_t t = millis();
+  if (ui::START.has(x, y)) {
+    if (!driving) { page = MAP_PAGE; startDrive(); }
+    else if (t < confirmUntil) { confirmUntil = 0; stopDrive(); }
+    else confirmUntil = t + 3000;
+  } else if (ui::MENU.has(x, y)) page = page == MAP_PAGE ? MENU_PAGE : MAP_PAGE;
+  else if (x >= ui::MAP_W) return;
+  else if (page != MAP_PAGE) tapPage(x, y);
+  else if (ui::ZOOM_IN.has(x, y)) setZoom(view.zoom + 1);
+  else if (ui::ZOOM_OUT.has(x, y)) setZoom(view.zoom - 1);
+  else if (!follow && ui::CENTER.has(x, y)) follow = true;
+  mapChanged = true;
+}
+
+static void readTouch() {
+  static bool down = false, moved = false;
+  static int x0 = 0, y0 = 0, lx = 0, ly = 0;
+  lgfx::touch_point_t p;
+  const bool now = lcd.getTouch(&p, 1) > 0;
+  const uint32_t t = millis();
+  if (now) {
+    touchedAt = t;
+    if (!down) { x0 = lx = p.x; y0 = ly = p.y; moved = false; }
+    else if (page == MAP_PAGE && x0 < ui::MAP_W && !ui::ZOOM_IN.has(x0, y0) && !ui::ZOOM_OUT.has(x0, y0)) {
+      if (abs(p.x - x0) + abs(p.y - y0) > 24) moved = true;
+      if (moved) {
+        follow = false;
+        view.at.x -= (int32_t)(p.x - lx) * (1 << mp::shift(view.zoom));
+        view.at.y -= (int32_t)(p.y - ly) * (1 << mp::shift(view.zoom));
+        lx = p.x; ly = p.y;
+        mapChanged = true;
+      }
+    }
+  } else if (down && !moved) tap(x0, y0);
+  down = now;
+  if (!follow && driving && !now && t - touchedAt > 45000) { follow = true; mapChanged = true; }
+}
+
+static void readBattery() {
+  uint8_t v[2], i[2];
+  if (!lgfx::i2c::readRegister(I2C, POWER_CHIP, 0x02, v, 2, 400000).has_value() ||
+      !lgfx::i2c::readRegister(I2C, POWER_CHIP, 0x01, i, 2, 400000).has_value()) { battery = -1; return; }
+  static float mv = 0, ma = 0;
+  const float nv = (uint16_t)(v[0] << 8 | v[1]) * 1.25f, na = (int16_t)(i[0] << 8 | i[1]) * -0.5f;  // plus is charging
+  mv = mv ? mv + (nv - mv) * 0.1f : nv;
+  ma = ma ? ma + (na - ma) * 0.1f : na;
+  if (mv < 5000) { battery = -1; charging = false; return; }
+  charging = ma > 30;
+  // Two cells in a row. The voltage sags under load, so take that off first.
+  const float cell = (mv - ma * 0.15f) / 2;
+  static const struct { int mv, pct; } curve[] = {{3300, 0}, {3500, 6}, {3600, 13}, {3700, 30}, {3750, 42}, {3800, 53}, {3900, 69}, {4000, 81}, {4100, 92}, {4170, 100}};
+  battery = cell >= 4170 ? 100 : 0;
+  for (int k = 1; k < 10; ++k)
+    if (cell >= curve[k - 1].mv && cell < curve[k].mv)
+      battery = curve[k - 1].pct + (int)((cell - curve[k - 1].mv) * (curve[k].pct - curve[k - 1].pct) / (curve[k].mv - curve[k - 1].mv));
+}
+
+// ------------------------------------------------------------------ main ----
+void setup() {
+  Serial.begin(115200);
+  Serial.setTxTimeoutMs(0);  // never wait for a computer that is not reading
+  Serial.printf("\n=== Biscuit Manager for Tab5 %s ===\n", VERSION);
+  lcd.init();  // also sets the board's power switches, with the charger on
+  lcd.setRotation(1);
+  lcd.fillScreen((uint32_t)ui::BACK);
+  prefs.begin("bmanager");
+  level = prefs.getInt("light", 1) & 3;
+  lcd.setBrightness(LEVELS[level]);
+  if (lcd.getBoard() == lgfx::board_t::board_M5Tab5) panel = (uint16_t*)static_cast<lgfx::Panel_DSI*>(lcd.getPanel())->config_detail().buffer;
+
+  for (M5Canvas* c : {&mapCanvas, &sideCanvas}) { c->setPsram(true); c->setColorDepth(lgfx::rgb565_nonswapped); }
+  if (!mapCanvas.createSprite(ui::MAP_W, ui::H) || !sideCanvas.createSprite(ui::SIDE_W, ui::H)) {
+    lcd.setFont(&fonts::FreeSans18pt7b);
+    lcd.drawString("Not enough memory", 60, 60);
+    for (;;) delay(1000);
+  }
+  // Switch the radio chip off and on, as SquachWatch does, so it starts fresh.
+  lgfx::i2c::bitOff(I2C, EXP2, EXP_OUT, WLAN_POWER, 100000);
+
+  cardLock = xSemaphoreCreateRecursiveMutex();
+  slotLock = xSemaphoreCreateMutex();
+  lines = xQueueCreate(200, sizeof(Line));
+  points = (ui::Point*)ps_malloc(POINTS_MAX * sizeof(ui::Point));
+  seen.begin(262144);
+  for (Slot& s : slots) if ((s.px = (uint16_t*)ps_malloc(mp::BLOCK * mp::BLOCK * 2))) ++slotCount; else break;
+
+  autoStart = prefs.getBool("auto", false);
+  theme = prefs.getInt("theme", 0) & 1;
+  target = prefs.getULong64("bridge", 0);
+  targetType = prefs.getUChar("type", 0);
+  view.zoom = std::max(mp::MIN_ZOOM, std::min(mp::MAX_ZOOM, (int)prefs.getInt("zoom", 15)));
+  view.at = mp::project(prefs.getDouble("lat", 28.538), prefs.getDouble("lon", -81.379));  // the last place, or Orlando
+  if (!target) page = PAIR_PAGE;
+
+  lgfx::i2c::bitOn(I2C, EXP2, EXP_OUT, WLAN_POWER, 100000);
+  const uint32_t powered = millis();
+  mountSd();
+  ui::side(sideCanvas, state());
+  show(sideCanvas, ui::MAP_W);
+  while (millis() - powered < 1500) delay(10);
+  xTaskCreatePinnedToCore(bleTask, "bridge", 12288, nullptr, 2, nullptr, 0);
+  xTaskCreatePinnedToCore(mapTask, "map", 16384, nullptr, 1, nullptr, 0);
+  Serial.printf("Ready: %d map blocks, %lu devices, %u kB free, %u kB of it fast\n", slotCount, (unsigned long)seen.slots(),
+                (unsigned)(ESP.getFreePsram() / 1024), (unsigned)(ESP.getFreeHeap() / 1024));
+}
+
+void loop() {
+  readTouch();
+  readGps();
+  readBridge();
+  track();
+  const uint32_t t = millis();
+
+  static uint32_t flushAt = 0, mountAt = 0, sideAt = 0, mapAt = 0, logAt = 0, batteryAt = 0, placeAt = 0, frameMs = 0;
+  static bool autoDone = false;
+  if (log_ && t - flushAt > 5000) { flushAt = t; Card lock; log_.flush(); }  // at most 5 seconds are lost if power goes
+  if (!sdOk && t - mountAt > 5000) { mountAt = t; if (mountSd()) mapChanged = true; }
+  if (driving) driveEnd = t;
+  if (autoStart && !autoDone && !driving && linked && sdOk && gps.usable(t)) { autoDone = true; page = MAP_PAGE; startDrive(); }
+  if (driving && t - placeAt > 600000) { placeAt = t; if (gps.usable(t)) savePlace(); }
+  if (t - batteryAt > 500) { batteryAt = t; readBattery(); }
+  if (follow && haveMe) view.at = me;
+
+  static char lastNote[64] = "";
+  static bool lastFix = false;
+  if (t - sideAt > 250) {
+    sideAt = t;
+    const ui::State s = state();
+    if (strcmp(lastNote, s.note) || lastFix != s.fix) { snprintf(lastNote, sizeof(lastNote), "%s", s.note); lastFix = s.fix; mapChanged = true; }
+    if (page != MAP_PAGE) mapChanged = true;  // lists change by themselves
+    ui::side(sideCanvas, s);
+    show(sideCanvas, ui::MAP_W);
+  }
+  // While a finger drags the map it is drawn as fast as it can be.
+  if (mapChanged && t - mapAt > (t - touchedAt < 300 ? 20u : 200u)) {
+    mapAt = t;
+    mapChanged = false;
+    if (page == MAP_PAGE) drawMap(state());
+    else drawPage();
+    show(mapCanvas, 0);
+    frameMs = millis() - t;
+  }
+  if (t - logAt > 10000) {
+    logAt = t;
+    Serial.printf("[%lu] bridge=%d ack=%d drive=%d gps=%lu fix=%d sats=%d sd=%d map=%d wifi=%lu+%lu ble=%lu rows=%lu lost=%lu dots=%u frame=%lums heap=%u\n",
+                  (unsigned long)(t / 1000), (int)linked, (int)acked, (int)driving, (unsigned long)gps.sentences, gps.usable(t), gps.fix.sats, (int)sdOk, (int)mapOk,
+                  (unsigned long)count_[0], (unsigned long)count_[1], (unsigned long)count_[2], (unsigned long)saved, (unsigned long)lostLines,
+                  (unsigned)pointCount, (unsigned long)frameMs, (unsigned)ESP.getFreeHeap());
+  }
+  delay(2);
+}
