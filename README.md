@@ -29,6 +29,14 @@ Do not update this board from the app. Those files are for the ESP32-C5.
 
 The board reports itself as `Biscuit DIY` `v1.17.0`, because the app keeps reconnecting without those details.
 
+## Cardputer ADV manager
+`BiscuitManagerADV` takes the place of the phone app on an M5Stack Cardputer ADV with the Cap LoRa-1262. It connects to the bridge (or one board), adds the GPS position and saves WiGLE 1.6 files to `biscuit/` on the SD card. **Status: new, not yet tested on hardware.**
+- Keys: ENTER start, ENTER twice stop, P pair, U upload, A start by itself, B dim.
+- Uploads to WDGWars and WiGLE need WiFi details and keys in `biscuit/config.txt`, which it creates. They are stored as plain text.
+- A device is saved when new, and again when at least 6 dB stronger. Nothing is saved without a GPS fix.
+- The bridge talks to one app at a time, so close Biscuit Manager on the phone.
+- The LoRa radio is not used. Its chip select (GPIO 5) is held high because it shares the SD card's wires.
+
 ## Screen version
 `BiscuitDIYESP32OLED` is the same scanner for the ideaspark ESP32 OLED-0.96 V3.0 (SSD1306, SDA 21, SCL 22, address 0x3C). It shows the state, devices found and scan time. Counts are of different addresses, so phones that change theirs count more than once. Tap BOOT to turn the picture; hold it for 1 second to switch the screen off or on.
 

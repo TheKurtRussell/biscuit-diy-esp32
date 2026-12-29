@@ -74,16 +74,16 @@ inline void home(LovyanGFX& g, const State& s) {
   g.setTextColor(DIM);
   snprintf(t, sizeof(t), "%lu rows", (unsigned long)s.saved);
   g.drawString(t, 238, 80);
-  if (s.fix) { snprintf(t, sizeof(t), "%d mph", s.mph); g.drawString(t, 238, 95); }
+  if (!s.driving && s.autoStart) g.drawString("auto start on", 238, 95);
+  else if (s.fix) { snprintf(t, sizeof(t), "%d mph", s.mph); g.drawString(t, 238, 95); }
 
   g.fillRect(0, 114, 240, 21, s.confirmStop ? BAD : s.note[0] ? WARN : LINE);
   g.setTextDatum(textdatum_t::middle_center);
   g.setTextColor(s.confirmStop || s.note[0] ? BG : INK);
   g.drawString(s.confirmStop ? "Press ENTER again to stop"
                : s.note[0]   ? s.note
-               : s.driving   ? "ENTER stop    B dim"
-               : s.autoStart ? "ENTER start  U upload  P pair  A auto on"
-                             : "ENTER start  U upload  P pair  A auto", 120, 125);
+               : s.driving   ? "ENTER stop     B dim"
+                             : "ENTER go  U send  P pair  A auto", 120, 125);
 }
 
 inline void pick(LovyanGFX& g, const State& s, const Choice* c, int n) {
@@ -100,7 +100,7 @@ inline void pick(LovyanGFX& g, const State& s, const Choice* c, int n) {
   }
   g.setTextColor(DIM);
   g.drawString("Wait for the bridge light to go solid.", 4, 99);
-  g.drawString(n > 1 ? "Then only one should be left." : "Close Biscuit Manager on your phone.", 4, 116);
+  g.drawString(n > 1 ? "Then only one should be left." : "Close the Biscuit app on your phone.", 4, 116);
 }
 
 inline void upload(LovyanGFX& g, const char* title, const char* const* lines, int n, int percent, bool done) {

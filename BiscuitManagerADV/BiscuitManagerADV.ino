@@ -140,6 +140,7 @@ static void bleTask(void*) {
       }
       continue;
     }
+    if (!client->isConnected()) { linked = false; continue; }
     if (on != target) { client->disconnect(); delay(300); linked = false; continue; }
     const uint32_t t = millis();
     const int want = driving ? 1 : 0;
@@ -312,7 +313,7 @@ static void onKey(char c, bool enter) {
   if (c == 'b') { level = (uint8_t)((level + 1) % 4); M5Cardputer.Display.setBrightness(levels[level]); return; }
   if (picking) {
     if (c >= '1' && c <= '3' && (size_t)(c - '1') < choiceAddrs.size()) pair(choiceAddrs[c - '1']);
-    else if (c == 'p' && target) picking = false;
+    else if (c == 'p') { target = prefs.getULong64("bridge", 0); picking = !target; }  // keep the old one
     return;
   }
   if (enter) {
@@ -540,8 +541,6 @@ void setup() {
   target = prefs.getULong64("bridge", 0);
   targetType = prefs.getUChar("type", 0);
   picking = !target;
-  for (uint32_t n = 32768; n >= 4096 && !seen.begin(n); n /= 2) {}
-  Serial.printf("Remembers %lu devices, %u bytes free\n", (unsigned long)seen.slots(), ESP.getFreeHeap());
   mountSd();
   Serial1.setRxBufferSize(4096);
   Serial1.begin(115200, SERIAL_8N1, GPS_RX, GPS_TX);
@@ -554,6 +553,10 @@ void setup() {
   scan->setInterval(100);
   scan->setWindow(80);
   scan->setMaxResults(100);
+  // Last, so it takes what is left but keeps 60 kB for connections and files.
+  for (uint32_t n = 32768; n >= 2048; n -= 2048)
+    if (ESP.getFreeHeap() > n * 4 + 60000 && ESP.getMaxAllocHeap() > n * 4 && seen.begin(n)) break;
+  Serial.printf("Remembers %lu devices\n", (unsigned long)seen.slots());
   xTaskCreatePinnedToCore(bleTask, "bridge", 8192, nullptr, 1, nullptr, 0);
   Serial.printf("Ready, %u bytes free\n", ESP.getFreeHeap());
 }

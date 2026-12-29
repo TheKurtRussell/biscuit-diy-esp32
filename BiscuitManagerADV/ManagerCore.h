@@ -139,7 +139,7 @@ inline bool parseRecord(const std::string& s, Record& r) {
 class Seen {
  public:
   enum Result { SAME, NEW, STRONGER };
-  // slots: a power of two, at least 4. Returns false when memory is short.
+  // slots: a multiple of 4. Returns false when memory is short.
   bool begin(uint32_t slots) {
     free(e_);
     e_ = (uint32_t*)calloc(slots, 4);
