@@ -25,6 +25,8 @@ jobs:
       - name: Collect web flasher files
         run: |
           mkdir site && cp web/* site/
+          rm site/make_careful.sh
+          bash web/make_careful.sh site/installer
           cp build/BiscuitDIYESP32.ino.bootloader.bin site/bootloader.bin
           cp build/BiscuitDIYESP32.ino.partitions.bin site/partitions.bin
           cp build/BiscuitDIYESP32.ino.bin site/firmware.bin
@@ -214,3 +216,13 @@ jobs:
           path: site
       - id: deploy
         uses: actions/deploy-pages@v4
+      - name: Compare the live files with the built ones
+        run: |
+          sleep 20
+          cd site
+          for f in $(find . -name '*.bin'); do
+            curl -sfL --retry 5 --retry-all-errors "${{ steps.deploy.outputs.page_url }}${f#./}?r=$GITHUB_RUN_ID" -o /tmp/live
+            cmp "$f" /tmp/live
+            echo "same: $f $(sha256sum < /tmp/live | cut -c1-16)"
+          done
+          curl -sfL "${{ steps.deploy.outputs.page_url }}installer/install-button.js" | wc -c
