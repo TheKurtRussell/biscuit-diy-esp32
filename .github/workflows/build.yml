@@ -104,7 +104,7 @@ jobs:
           arduino-cli config add board_manager.additional_urls https://espressif.github.io/arduino-esp32/package_esp32_index.json
           arduino-cli core update-index
           arduino-cli core install esp32:esp32@3.3.4
-          arduino-cli lib install "NimBLE-Arduino@2.6.1" "M5Cardputer@1.1.1"
+          arduino-cli lib install "NimBLE-Arduino@2.6.1" "M5GFX@0.3.2" "M5Unified@0.3.2" "M5Cardputer@1.1.1"
           arduino-cli lib list
       - name: Compile
         run: arduino-cli compile --fqbn esp32:esp32:m5stack_cardputer:PartitionScheme=default_8MB --output-dir build BiscuitManagerADV

@@ -19,7 +19,7 @@
 #include "ManagerCore.h"
 #include "Screens.h"
 
-static const char* VERSION = "0.1.0";
+static const char* VERSION = "0.1.1";
 static const char* SVC_UUID = "4fafc201-1fb5-459e-8fcc-c5c9c331914b";
 static const char* CMD_UUID = "beb5483e-36e1-4688-b7f5-ea07361b26a8";
 static const char* RSP_UUID = "beb5483e-36e1-4688-b7f5-ea07361b26a9";
@@ -519,7 +519,7 @@ void setup() {
   M5Cardputer.begin(cfg, true);
   Serial.begin(115200);
   Serial.printf("\n=== Biscuit Manager for Cardputer ADV %s ===\n", VERSION);
-  M5Cardputer.Display.setRotation(1);
+  M5Cardputer.Display.setRotation(0);  // upright since M5GFX 0.3.0; older versions used 1
   M5Cardputer.Display.setBrightness(110);
   canvas.setColorDepth(8);
   if (!canvas.createSprite(240, 135)) Serial.println("No memory for the screen");
