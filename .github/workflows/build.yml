@@ -91,9 +91,38 @@ jobs:
         with:
           name: bridge
           path: bridge
+  manager:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Test the manager logic
+        run: g++ -std=c++17 -Wall test/test_manager.cpp -o /tmp/t && /tmp/t
+      - uses: arduino/setup-arduino-cli@v2
+      - name: Install ESP32 core and libraries
+        run: |
+          arduino-cli config init
+          arduino-cli config add board_manager.additional_urls https://espressif.github.io/arduino-esp32/package_esp32_index.json
+          arduino-cli core update-index
+          arduino-cli core install esp32:esp32@3.3.4
+          arduino-cli lib install "NimBLE-Arduino@2.6.1" "M5Cardputer@1.1.1"
+          arduino-cli lib list
+      - name: Compile
+        run: arduino-cli compile --fqbn esp32:esp32:m5stack_cardputer:PartitionScheme=default_8MB --output-dir build BiscuitManagerADV
+      - name: Collect files
+        run: |
+          mkdir manager
+          cp build/BiscuitManagerADV.ino.bootloader.bin manager/bootloader.bin
+          cp build/BiscuitManagerADV.ino.partitions.bin manager/partitions.bin
+          cp build/BiscuitManagerADV.ino.bin manager/BiscuitManagerADV.bin
+          cp "$(find ~/.arduino15/packages/esp32/hardware/esp32 -name boot_app0.bin | head -1)" manager/boot_app0.bin
+          ls -l manager
+      - uses: actions/upload-artifact@v4
+        with:
+          name: manager
+          path: manager
   # Free GitHub accounts can only publish a page from a public repo.
   publish:
-    needs: [build, oled, bridge]
+    needs: [build, oled, bridge, manager]
     if: ${{ !github.event.repository.private && github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-latest
     permissions:
@@ -118,6 +147,10 @@ jobs:
         with:
           name: oled
           path: site/oled
+      - uses: actions/download-artifact@v4
+        with:
+          name: manager
+          path: site/manager
       - uses: actions/upload-pages-artifact@v3
         with:
           path: site
