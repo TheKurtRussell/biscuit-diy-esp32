@@ -128,7 +128,7 @@ jobs:
         with:
           python-version: "3.13"
       - name: Install PlatformIO
-        run: pip install https://github.com/pioarduino/platformio-core/archive/refs/tags/v6.1.18.zip || pip install platformio
+        run: pip install platformio==6.2.0
       - name: Compile
         run: pio run -d BiscuitCheckTab5
       - name: Collect web flasher files
