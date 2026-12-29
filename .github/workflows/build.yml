@@ -120,9 +120,31 @@ jobs:
         with:
           name: manager
           path: manager
+  tab5check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Install PlatformIO
+        run: pip install https://github.com/pioarduino/platformio-core/archive/refs/tags/v6.1.18.zip || pip install platformio
+      - name: Compile
+        run: pio run -d BiscuitCheckTab5
+      - name: Collect web flasher files
+        run: |
+          mkdir tab5check
+          cp BiscuitCheckTab5/.pio/build/check/firmware.bin tab5check/
+          python3 BiscuitCheckTab5/make_slot2.py tab5check/start-slot2.bin
+          test $(stat -c %s tab5check/firmware.bin) -lt 6291456
+          ls -l tab5check
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tab5check
+          path: tab5check
   # Free GitHub accounts can only publish a page from a public repo.
   publish:
-    needs: [build, oled, bridge, manager]
+    needs: [build, oled, bridge, manager, tab5check]
     if: ${{ !github.event.repository.private && github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-latest
     permissions:
@@ -151,6 +173,10 @@ jobs:
         with:
           name: manager
           path: site/manager
+      - uses: actions/download-artifact@v4
+        with:
+          name: tab5check
+          path: site/tab5check
       - uses: actions/upload-pages-artifact@v3
         with:
           path: site

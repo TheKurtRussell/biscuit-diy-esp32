@@ -1,0 +1,19 @@
+# Tab5 manager: plan
+
+**Why:** a bigger screen than the Cardputer for driving, with a live map and the saved drives.
+
+**Rules**
+- Never write to the ESP32-C6. The app matches the C6 software SquachWatch installed (ESP-Hosted 2.12.13).
+- Never write a charging setting. Only read the power chip.
+- SquachWatch stays in app slot 1 (`app0`). Ours goes in slot 2 (`app1`), with a way back on screen.
+- The Cardputer firmware stays as it is.
+
+**Steps**
+1. Tab5 check: proves radio, bridge, GPS (Unit GPS v1.1 on Port A), SD card and battery on the real board.
+2. Manager: same logic as `BiscuitManagerADV/ManagerCore.h`, touch screen, live map with new networks, WiGLE files.
+3. Saved drives: list, map, search, upload. Opens the Cardputer's files too.
+
+**Map:** tiles on the SD card, made from open map data, Florida first. OpenStreetMap's own tile server does not allow offline use.
+
+**Ways considered:** updating the C6 to the newest release (rejected: a bad update needs wires to recover);
+replacing SquachWatch (rejected: loses the working fallback); a second app slot (chosen).

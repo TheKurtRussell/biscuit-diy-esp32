@@ -1,0 +1,14 @@
+{
+  "name": "Tab5 check (keeps SquachWatch)",
+  "version": "0.1.0",
+  "new_install_prompt_erase": true,
+  "builds": [
+    {
+      "chipFamily": "ESP32-P4",
+      "parts": [
+        { "path": "tab5check/start-slot2.bin", "offset": 57344 },
+        { "path": "tab5check/firmware.bin", "offset": 6356992 }
+      ]
+    }
+  ]
+}
