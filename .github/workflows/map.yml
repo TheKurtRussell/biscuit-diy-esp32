@@ -1,0 +1,30 @@
+name: Make the Florida map
+# Cuts Florida out of the open Protomaps world map (OpenStreetMap data) and puts
+# it on the releases page. Run it again by hand for newer roads.
+on:
+  workflow_dispatch:
+  push:
+    branches: [tab5-manager]
+    paths: [.github/workflows/map.yml]
+permissions:
+  contents: write
+jobs:
+  map:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Cut out the map
+        run: |
+          curl -sfL https://github.com/protomaps/go-pmtiles/releases/download/v1.31.2/go-pmtiles_1.31.2_Linux_x86_64.tar.gz | tar xz pmtiles
+          KEY=$(curl -sf https://build-metadata.protomaps.dev/builds.json | jq -r 'map(select(.key|test("^[0-9]{8}.pmtiles$")))|sort_by(.key)|last|.key')
+          echo "World map $KEY"
+          ./pmtiles extract https://build.protomaps.com/$KEY map.pmtiles --bbox=-87.70,24.35,-79.90,31.10 --maxzoom=14
+          ./pmtiles extract map.pmtiles sample-orlando.pmtiles --bbox=-81.55,28.40,-81.25,28.65
+          ./pmtiles show map.pmtiles
+          ls -l
+          echo "KEY=$KEY" >> $GITHUB_ENV
+      - name: Put it on the releases page
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view map-florida -R $GITHUB_REPOSITORY >/dev/null 2>&1 || gh release create map-florida -R $GITHUB_REPOSITORY --latest=false --title "Florida map for the Tab5 manager" --notes "Copy map.pmtiles into the biscuit folder on the SD card. Made from Protomaps build ${KEY%.pmtiles}. Map data (c) OpenStreetMap contributors, ODbL."
+          gh release upload map-florida map.pmtiles sample-orlando.pmtiles --clobber -R $GITHUB_REPOSITORY
