@@ -16,6 +16,7 @@
 #include <SD.h>
 #include <SPI.h>
 #include <WiFi.h>
+#include <base64.h>
 #include <algorithm>
 #include <atomic>
 #include <esp32-hal-hosted.h>
@@ -25,10 +26,11 @@
 #include <miniz.h>
 #include <vector>
 #include "ManagerCore.h"
+#include "Recap.h"
 #include "Turf.h"
 #include "Views.h"
 
-static const char* VERSION = "0.2.0";
+static const char* VERSION = "0.3.0";
 static const char* SVC_UUID = "4fafc201-1fb5-459e-8fcc-c5c9c331914b";
 static const char* CMD_UUID = "beb5483e-36e1-4688-b7f5-ea07361b26a8";
 static const char* RSP_UUID = "beb5483e-36e1-4688-b7f5-ea07361b26a9";
@@ -38,6 +40,7 @@ static const char* TURF = "/biscuit/territory.bin";
 static const char* CONFIG = "/biscuit/config.txt";  // the same file the Cardputer uses
 static const uint32_t FILE_MAX = 5000000;  // start a new file here, uploads stay manageable
 static const size_t POINTS_MAX = 120000;
+static const char* ZONE = "EST5EDT,M3.2.0,M11.1.0";  // files are in UTC, the screen shows Eastern time
 
 // The Tab5's internal I2C bus, opened by M5GFX. Only loop() uses it.
 static const int I2C = 1;
@@ -51,7 +54,7 @@ static Preferences prefs;
 
 static char note[64] = "";
 static uint32_t noteUntil = 0;
-static void say(const char* s, uint32_t ms = 4000) { snprintf(note, sizeof(note), "%s", s); noteUntil = millis() + ms; }
+static void say(const std::string& s, uint32_t ms = 4000) { snprintf(note, sizeof(note), "%s", s.c_str()); noteUntil = millis() + ms; }
 
 // ------------------------------------------------------------- Bluetooth ----
 struct Line { uint8_t len; char s[240]; };
@@ -63,7 +66,8 @@ static std::atomic<uint64_t> target{0};
 static std::atomic<uint8_t> targetType{0};
 static std::atomic<bool> linked{false}, driving{false}, timeAsked{false};
 static std::atomic<int> acked{-1}, radio{0};  // acked: 1 scanning, 0 stopped. radio: 1 on, -1 failed
-static std::atomic<uint32_t> lastLine{0}, lostLines{0};
+static std::atomic<uint32_t> lastLine{0}, lostLines{0}, linkDrops{0};
+static std::atomic<bool> askBoards{false};
 static char timeReply[48] = "";  // guarded by foundLock
 static NimBLEClient* client = nullptr;
 static NimBLERemoteCharacteristic* cmdChr = nullptr;
@@ -71,7 +75,7 @@ static mc::LineBuffer incoming;
 
 class ClientEvents : public NimBLEClientCallbacks {
   void onDisconnect(NimBLEClient*, int reason) override {
-    linked = false;
+    if (linked.exchange(false)) ++linkDrops;
     Serial.printf("Bridge disconnected (%d)\n", reason);
   }
 } clientEvents;
@@ -184,6 +188,7 @@ static void bleTask(void*) {
       send(want ? "CMD:wardriveall:\n" : "CMD:stopscan:\n");
     }
     if (acked == want) sentAt = 0;
+    if (askBoards.exchange(false)) send("CMD:nodestats:\n");
     if (timeAsked) {
       char reply[48];
       portENTER_CRITICAL(&foundLock);
@@ -202,6 +207,7 @@ struct Card { Card() { xSemaphoreTakeRecursive(cardLock, portMAX_DELAY); } ~Card
 static std::atomic<bool> sdOk{false}, mapOk{false}, mapTry{false};
 static File log_, mapFile;
 static uint32_t logBytes = 0, saved = 0;
+static std::vector<std::string> driveFiles;  // of the drive now running, or the last one
 
 static bool mountSd() {
   Card lock;
@@ -227,6 +233,7 @@ static bool openLog(const mc::Fix& f) {
   snprintf(path, sizeof(path), "%s/drive_%04d%02d%02d_%02d%02d%02d.csv", DIR, f.year, f.month, f.day, f.hour, f.minute, f.second);
   log_ = SD.open(path, FILE_APPEND);
   if (!log_) return false;
+  driveFiles.push_back(path);
   const std::string h = std::string("WigleWifi-1.6,appRelease=") + VERSION + ",model=Tab5,release=" + VERSION +
       ",device=biscuit-manager-tab5,display=1280x720,board=ESP32-P4,brand=M5Stack,star=Sol,body=3,subBody=0\n"
       "MAC,SSID,AuthMode,FirstSeen,Channel,Frequency,RSSI,CurrentLatitude,CurrentLongitude,AltitudeMeters,AccuracyMeters,RCOIs,MfgrId,Type\n";
@@ -241,14 +248,118 @@ struct Slot { ui::Block b; std::vector<mp::Label> labels; uint16_t* px = nullptr
 struct Need { int zoom; uint32_t x, y; };
 static Slot slots[20];
 static int slotCount = 0;
+static std::atomic<bool> mapChanged{true};
 static SemaphoreHandle_t slotLock;       // guards slots, needs, theme, turf and turfOn
 static std::vector<Need> needs;
 static int theme = 0;                    // 0 night, 1 day
 static bool turfOn = true;
 static mp::Turf turf;                    // changed only by the map task
-static int look() { return theme | (turfOn && !turf.empty() ? 2 : 0); }  // blocks are kept per look
+static int turfAge = 0;                  // goes up when the territory changes
+static int look() { return theme | (turfOn && !turf.empty() ? 2 | turfAge << 2 : 0); }  // blocks are kept per look
+
+// Newer territory for one area, from the live task to the map task.
+struct Fresh { mp::Turf turf; double west, south, east, north; };
+static std::atomic<Fresh*> fresh_{nullptr};
+static std::atomic<bool> saveTurf{false};
+
+// A drive being read for its recap. loop() asks, the map task works, and
+// loop() may only look at the results while the state is READY.
+enum { NOTHING, ASKED, WORKING, READY };
+static std::atomic<int> recapState{NOTHING}, recapPercent{0};
+static std::vector<std::string> recapFiles;
+static rc::Recap recap;
+static std::string recapTurf;
+static std::vector<ui::Point> recapPoints;
+static std::vector<mp::World> recapRoute;
+
+static void makeRecap() {
+  static char buf[16384];
+  recap.clear();
+  recapPoints.clear();
+  recapRoute.clear();
+  std::string line;
+  auto read = [&](const std::string& path, bool boards, int from, int to) {
+    size_t size = 0, done = 0;
+    File f;
+    { Card lock; if (!SD.exists(path.c_str())) return; f = SD.open(path.c_str()); if (f) size = f.size(); }
+    if (!f) return;
+    for (;;) {
+      size_t n;
+      { Card lock; n = sdOk ? f.read((uint8_t*)buf, sizeof(buf)) : 0; }
+      if (!n || n > sizeof(buf)) break;
+      for (size_t i = 0; i < n; ++i) {
+        if (buf[i] != '\n') { if (line.size() < 400) line += buf[i]; continue; }
+        if (boards) recap.addBoard(line); else recap.add(line);
+        line.clear();
+      }
+      done += n;
+      if (size) recapPercent = from + (int)((to - from) * (uint64_t)done / size);
+      delay(1);
+    }
+    line.clear();
+    Card lock;
+    f.close();
+  };
+  for (size_t i = 0; i < recapFiles.size(); ++i) read(recapFiles[i], false, (int)(100 * i / recapFiles.size()), (int)(100 * (i + 1) / recapFiles.size()));
+  if (recapFiles.size()) read(recapFiles[0].substr(0, recapFiles[0].size() - 4) + ".boards", true, 100, 100);
+  recap.finish();
+
+  for (const rc::Spot& p : recap.spots) {
+    const mp::World w = mp::project(p.lat, p.lon);
+    const uint32_t h = (p.entry + 1) * 2654435761u;
+    const float a = (h >> 10 & 1023) * (float)(2 * M_PI / 1024), d = 30 + (h >> 20 & 63) * 1.4f;
+    recapPoints.push_back({w.x, w.y, recap.entries[p.entry].type, (int8_t)(cosf(a) * d), (int8_t)(sinf(a) * d)});
+  }
+  for (const auto& p : recap.route) recapRoute.push_back(p.first > 900 ? mp::World() : mp::project(p.first, p.second));
+
+  // Whose ground was it? Only this task changes the territory, so it may read it freely.
+  std::vector<int64_t> squares;
+  for (const auto& p : recap.route) if (p.first < 900) {
+    const int64_t k = (int64_t)floor(p.first / turf.step) * 1000000 + (int64_t)floor(p.second / turf.step);
+    if (squares.empty() || squares.back() != k) squares.push_back(k);
+  }
+  std::sort(squares.begin(), squares.end());
+  squares.erase(std::unique(squares.begin(), squares.end()), squares.end());
+  int mine = 0, other = 0, open = 0;
+  for (const int64_t k : squares) {
+    const int32_t lat = (int32_t)floor(k / 1e6 + 0.5), lng = (int32_t)(k - (int64_t)lat * 1000000);
+    const mp::Turf::Cell* c = turf.at(lat, lng);
+    if (!c) ++open; else if (turf.teams[c->team].id == turf.mine) ++mine; else ++other;
+  }
+  char t[100];
+  if (turf.empty()) snprintf(t, sizeof(t), "No territory data on the card");
+  else if (turf.mine) snprintf(t, sizeof(t), "%u squares: %d yours, %d other teams, %d free", (unsigned)squares.size(), mine, other, open);
+  else snprintf(t, sizeof(t), "%u squares: %d held, %d free", (unsigned)squares.size(), other, open);
+  recapTurf = t;
+  Serial.printf("Recap: %lu rows, %lu found, %u kB fast memory free\n", (unsigned long)recap.rows, (unsigned long)recap.total(), (unsigned)(ESP.getFreeHeap() / 1024));
+}
+
+// Puts live territory in place. Runs in the map task.
+static void takeFresh() {
+  if (Fresh* n = fresh_.load()) {
+    mp::Turf next = turf;
+    const uint32_t mine = turf.mine;
+    const bool changed = next.merge(n->turf, n->west, n->south, n->east, n->north);
+    next.mine = mine;
+    xSemaphoreTake(slotLock, portMAX_DELAY);
+    std::swap(turf, next);
+    if (changed) ++turfAge;
+    xSemaphoreGive(slotLock);
+    if (changed) mapChanged = true;
+    delete n;
+    fresh_ = nullptr;
+  }
+  if (saveTurf.exchange(false) && !turf.empty()) {
+    const std::string bytes = turf.save();
+    Card lock;
+    static const char* TEMP = "/biscuit/territory.tmp";
+    File f = sdOk ? SD.open(TEMP, FILE_WRITE) : File();
+    const bool ok = f && f.write((const uint8_t*)bytes.data(), bytes.size()) == bytes.size();
+    if (f) f.close();
+    if (ok) { SD.remove(TURF); SD.rename(TEMP, TURF); }
+  }
+}
 static uint32_t useClock = 0;
-static std::atomic<bool> mapChanged{true};
 
 static bool readMap(void*, uint32_t at, void* d, uint32_t n) {
   Card lock;
@@ -292,6 +403,8 @@ static void mapTask(void*) {
       else Serial.println("No usable map file on the card");
       mapChanged = true;
     }
+    takeFresh();
+    if (recapState == ASKED) { recapState = WORKING; makeRecap(); recapState = READY; mapChanged = true; }
     Need todo = {-1, 0, 0};
     int into = -1, colors = 0;
     if (mapOk) {
@@ -385,8 +498,37 @@ static mp::World me;
 static bool haveMe = false;
 static char feed[6][34] = {};
 static uint8_t feedType[6] = {};
-enum Page { MAP_PAGE, MENU_PAGE, PAIR_PAGE };
+enum Page { MAP_PAGE, MENU_PAGE, PAIR_PAGE, DRIVES_PAGE, RECAP_PAGE };
 static Page page = MAP_PAGE;
+
+struct Tally { std::string role; rc::Counter heard, kept, drops; };
+static std::vector<Tally> tally;     // what each board did on this drive
+static ui::RecapView recapView;
+
+static void openRecap(const std::vector<std::string>& files, const std::string& title) {
+  if (recapState == ASKED || recapState == WORKING) return;
+  recapFiles = files;
+  recapView = ui::RecapView();
+  recapView.title = title;
+  recapPercent = 0;
+  recapState = ASKED;
+  page = RECAP_PAGE;
+}
+// "/biscuit/drive_20261229_190501.csv" in UTC becomes "Tue Dec 29, 2:05 PM".
+static std::string driveTitle(const std::string& path) {
+  int y, mo, d, h, mi, s;
+  const size_t at = path.rfind("drive_");
+  if (at == std::string::npos || sscanf(path.c_str() + at, "drive_%4d%2d%2d_%2d%2d%2d", &y, &mo, &d, &h, &mi, &s) != 6) return path;
+  const time_t t = (time_t)rc::seconds(y, mo, d, h, mi, s);
+  struct tm l;
+  localtime_r(&t, &l);
+  char b[40], c[12];
+  strftime(b, sizeof(b), "%a %b ", &l);
+  snprintf(c, sizeof(c), "%d, %d", l.tm_mday, (l.tm_hour + 11) % 12 + 1);
+  char e[12];
+  strftime(e, sizeof(e), ":%M %p", &l);
+  return std::string(b) + c + e;
+}
 
 static void savePlace() {
   if (!gps.fix.at) return;
@@ -397,6 +539,9 @@ static void startDrive() {
   if (!sdOk) { say("Put in an SD card first"); return; }
   if (!target) { page = PAIR_PAGE; return; }
   seen.clear();
+  driveFiles.clear();
+  tally.clear();
+  linkDrops = 0;
   count_[0] = count_[1] = count_[2] = saved = 0;
   route.clear();
   pointCount = 0;
@@ -410,9 +555,18 @@ static void stopDrive() {
   driving = false;
   closeLog();
   savePlace();
-  char t[48];
-  snprintf(t, sizeof(t), "Saved %lu rows", (unsigned long)saved);
-  say(t);
+  saveTurf = true;
+  if (driveFiles.empty()) { say("Nothing saved: there was no GPS position"); return; }
+  {
+    Card lock;
+    File f = SD.open((driveFiles[0].substr(0, driveFiles[0].size() - 4) + ".boards").c_str(), FILE_WRITE);
+    if (f) {
+      f.printf("link,%lu\n", (unsigned long)linkDrops);
+      for (const Tally& b : tally) f.printf("board,%s,%lu,%lu,%lu\n", b.role.c_str(), (unsigned long)b.heard.sum, (unsigned long)b.kept.sum, (unsigned long)b.drops.sum);
+      f.close();
+    }
+  }
+  openRecap(driveFiles, "Recap: " + driveTitle(driveFiles[0]));
 }
 
 static void addFeed(const mc::Record& r, uint8_t type) {
@@ -464,7 +618,19 @@ static void readBridge() {
     else if (s == "RSP:wardriveall:OK") acked = 1;
     else if (s == "RSP:stopscan:OK") acked = 0;
     else if (s.compare(0, 13, "TIME:REQUEST:") == 0) timeAsked = true;
+    else if (driving && s.compare(0, 6, "NODES:") == 0) {
+      std::vector<rc::Board> b;
+      if (!rc::parseNodes(s, b)) continue;
+      if (tally.size() < b.size()) tally.resize(b.size());
+      for (size_t k = 0; k < b.size(); ++k) {
+        tally[k].heard.see(b[k].heard); tally[k].kept.see(b[k].kept); tally[k].drops.see(b[k].drops);
+        const bool busy = b[k].role.find("away") == std::string::npos && b[k].role.find("idle") == std::string::npos;
+        if (busy || tally[k].role.empty()) tally[k].role = b[k].role;  // its last real job
+      }
+    }
   }
+  static uint32_t askedAt = 0;
+  if (driving && linked && acked == 1 && millis() - askedAt > (tally.empty() ? 5000u : 15000u)) { askedAt = millis(); askBoards = true; }
 }
 
 // Follows the position and draws the route behind it.
@@ -537,6 +703,8 @@ static void updateNeeds() {
   for (const Far& f : v) needs.push_back(f.n);
 }
 
+static std::atomic<bool> liveOn{false};
+static std::string liveText();
 static ui::State state() {
   const uint32_t t = millis();
   ui::State s;
@@ -570,6 +738,7 @@ static ui::State state() {
     }
     xSemaphoreGive(slotLock);
   }
+  if (liveOn) snprintf(s.live, sizeof(s.live), "live: %s", liveText().c_str());
   if (t < noteUntil) snprintf(s.note, sizeof(s.note), "%s", note);
   else if (radio < 0) snprintf(s.note, sizeof(s.note), "Radio chip did not start. Turn the Tab5 off and on");
   else if (driving && !s.sd) snprintf(s.note, sizeof(s.note), "SD card problem: not saving");
@@ -585,11 +754,16 @@ static void drawMap(const ui::State& s) {
   updateNeeds();
   const int colors = look();
   auto find = [&](int z, uint32_t x, uint32_t y) -> const ui::Block* {
+    Slot* old = nullptr;
     for (int i = 0; i < slotCount; ++i) {
       Slot& k = slots[i];
-      if (k.ready && k.theme == colors && k.b.zoom == z && k.b.x == x && k.b.y == y) { k.used = ++useClock; return &k.b; }
+      if (k.ready && k.b.zoom == z && k.b.x == x && k.b.y == y) {
+        if (k.theme == colors) { k.used = ++useClock; return &k.b; }
+        old = &k;
+      }
     }
-    return nullptr;
+    if (old) old->used = ++useClock;  // an older look until the new one is drawn
+    return old ? &old->b : nullptr;
   };
   ui::map(mapCanvas, p, view, (colors & 1) ? mp::DAY : mp::NIGHT, find, route, points, pointCount, haveMe, me, course, s);
   xSemaphoreGive(slotLock);
@@ -599,35 +773,6 @@ static const esp_partition_t* otherApp() {
   const esp_partition_t* p = esp_partition_find_first(ESP_PARTITION_TYPE_APP, ESP_PARTITION_SUBTYPE_APP_OTA_0, nullptr);
   esp_app_desc_t d;
   return p && p != esp_ota_get_running_partition() && esp_ota_get_partition_description(p, &d) == ESP_OK ? p : nullptr;
-}
-
-static void drawPage() {
-  std::vector<std::pair<std::string, std::string>> rows;
-  if (page == MENU_PAGE) {
-    const uint64_t a = target;
-    rows = {{"Pair bridge", a ? NimBLEAddress(a, targetType.load()).toString() : "None"},
-            {"Start by itself", autoStart ? "On" : "Off"},
-            {"Brightness", LEVEL_NAMES[level]},
-            {"Map colors", theme ? "Day" : "Night"},
-            {"Team territory", turf.empty() ? "None yet" : turfOn ? "On" : "Off"},
-            {"Get new territory", driving ? "Stop the drive first" : turf.empty() ? "Needs Wi-Fi" : std::string("Have ") + std::string(turf.through).substr(0, 16)},
-            {"Back to SquachWatch", driving ? "Stop the drive first" : otherApp() ? "" : "Not found"},
-            {"Close", ""}};
-    ui::page(mapCanvas, "Menu", rows, (std::string("Biscuit Manager for Tab5 ") + VERSION + ". Unofficial.").c_str());
-    return;
-  }
-  Found f[8];
-  portENTER_CRITICAL(&foundLock);
-  memcpy(f, found, sizeof(f));
-  portEXIT_CRITICAL(&foundLock);
-  choices.clear();
-  for (const Found& x : f) if (x.addr && millis() - x.at < 6000) choices.push_back(x);
-  std::sort(choices.begin(), choices.end(), [](const Found& a, const Found& b) { return a.addr < b.addr; });  // rows stay put
-  if (choices.size() > 5) choices.resize(5);
-  for (const Found& x : choices) rows.push_back({NimBLEAddress(x.addr, x.type).toString(), std::to_string(x.rssi) + " dBm"});
-  if (choices.empty()) rows.push_back({"Looking for bridges...", ""});
-  rows.push_back({"Cancel", ""});
-  ui::page(mapCanvas, "Pick your bridge", rows, "Nodes show up too. The bridge has the address you used before. Close the phone app first.");
 }
 
 static void setZoom(int z) {
@@ -648,16 +793,40 @@ extern const uint8_t caStart[] asm("_binary_x509_crt_bundle_start");
 extern const uint8_t caEnd[] asm("_binary_x509_crt_bundle_end");
 static std::vector<std::string> report;
 
-static void goOnline() {
-  prefs.putBool("online", true);
+enum Job { NO_JOB, GET_TURF, UPLOAD };
+static const char* JOB_NAMES[] = {"", "Team territory", "Upload drives"};
+static int job = NO_JOB;
+static void goOnline(Job j) {
+  prefs.putInt("job", j);
+  savePlace();
   { Card lock; if (mapFile) mapFile.close(); SD.end(); }
   ESP.restart();
+}
+
+struct Settings { std::string ssid, pass, spotSsid, spotPass, key, wigleName, wigleToken; bool file = false; };
+static Settings readSettings() {
+  Settings c;
+  Card lock;
+  if (!sdOk || !SD.exists(CONFIG)) return c;
+  File f = SD.open(CONFIG);
+  c.file = f;
+  while (f && f.available()) {
+    String l = f.readStringUntil('\n');
+    l.trim();
+    std::string k, v;
+    if (!mc::setting(std::string(l.c_str()), k, v)) continue;
+    if (k == "ssid") c.ssid = v; else if (k == "pass") c.pass = v; else if (k == "wdg_key") c.key = v;
+    else if (k == "hotspot_ssid") c.spotSsid = v; else if (k == "hotspot_pass") c.spotPass = v;
+    else if (k == "wigle_name") c.wigleName = v; else if (k == "wigle_token") c.wigleToken = v;
+  }
+  if (f) f.close();
+  return c;
 }
 static void tell(const std::string& s, bool same = false) {  // same: replaces the last line
   if (same && report.size()) report.back() = s;
   else { report.push_back(s); Serial.println(s.c_str()); }
   if (report.size() > 9) report.erase(report.begin());
-  ui::online(mapCanvas, report, false);
+  ui::online(mapCanvas, JOB_NAMES[job], report, false);
   show(mapCanvas, 0);
 }
 static bool buttonTapped() {
@@ -671,13 +840,14 @@ static bool buttonTapped() {
 class Sink : public Stream {  // collects an answer in memory
  public:
   std::vector<char> data;
+  std::function<bool(size_t)> progress;  // returns false to stop
   uint32_t shown = 0;
   bool stop = false;
   size_t write(uint8_t b) override { return write(&b, 1); }
   size_t write(const uint8_t* d, size_t n) override {
     if (stop || data.size() + n > 12000000) return 0;
     data.insert(data.end(), (const char*)d, (const char*)d + n);
-    if (millis() - shown > 500) { shown = millis(); tell("Downloading: " + std::to_string(data.size() / 1024) + " KB", true); stop = buttonTapped(); }
+    if (progress && millis() - shown > 500) { shown = millis(); stop = !progress(data.size()); }
     return n;
   }
   int available() override { return 0; }
@@ -702,31 +872,59 @@ static int get(const std::string& path, const std::string& key, Sink& to) {
   return code;
 }
 
-static void fetchTurf() {
-  if (!sdOk) { tell("No SD card"); return; }
-  std::string ssid, pass, key;
-  File f = SD.open(CONFIG);
-  while (f && f.available()) {
-    String l = f.readStringUntil('\n');
-    l.trim();
-    std::string k, v;
-    if (!mc::setting(std::string(l.c_str()), k, v)) continue;
-    if (k == "ssid") ssid = v; else if (k == "pass") pass = v; else if (k == "wdg_key") key = v;
+// Joins Wi-Fi for a job: home first, then the hotspot. Tells what went wrong.
+static bool goJoin(const Settings& c) {
+  std::vector<std::pair<std::string, std::string>> nets;
+  if (!c.ssid.empty()) nets.push_back({c.ssid, c.pass});
+  if (!c.spotSsid.empty()) nets.push_back({c.spotSsid, c.spotPass});
+  WiFi.mode(WIFI_STA);
+  bool on = false;
+  for (const auto& n : nets) {
+    tell("Joining " + mp::plain(n.first.data(), n.first.size()));
+    WiFi.begin(n.first.c_str(), n.second.c_str());
+    for (const uint32_t t = millis(); !(on = WiFi.status() == WL_CONNECTED) && millis() - t < 25000; delay(50))
+      if (buttonTapped()) { tell("Cancelled"); return false; }
+    if (on) break;
+    WiFi.disconnect();
+    delay(300);
   }
-  if (f) f.close();
-  if (ssid.empty() || key.empty()) {
-    if (!SD.exists(CONFIG) && (f = SD.open(CONFIG, FILE_WRITE))) {
+  if (!on) { tell("Could not join. Check the name and password,"); tell("and that it is a 2.4 GHz network."); return false; }
+  configTzTime(ZONE, "pool.ntp.org", "time.google.com");  // certificates need the date
+  for (const uint32_t t = millis(); time(nullptr) < 1700000000; delay(50)) {
+    if (buttonTapped()) { tell("Cancelled"); return false; }
+    if (millis() - t > 20000) { tell("Joined, but could not get the time"); return false; }
+  }
+  return true;
+}
+// Says exactly which lines of config.txt are missing.
+static bool complete(const Settings& c, bool wigleWillDo) {
+  std::string need;
+  if (c.ssid.empty() && c.spotSsid.empty()) need += " ssid";
+  if (c.key.empty() && !(wigleWillDo && !c.wigleName.empty() && !c.wigleToken.empty())) need += " wdg_key";
+  if (need.empty()) return true;
+  if (!c.file) {
+    File f = SD.open(CONFIG, FILE_WRITE);
+    if (f) {
       f.print("# Anyone holding this card can read these, so keep it safe.\n"
-              "# A 2.4 GHz Wi-Fi network.\nssid=\npass=\n"
+              "# Home Wi-Fi, 2.4 GHz.\nssid=\npass=\n"
+              "# Phone hotspot, for live territory while driving. 2.4 GHz.\nhotspot_ssid=\nhotspot_pass=\n"
               "# From your profile page on wdgwars.pl\nwdg_key=\n"
-              "# From wigle.net/account: API Name and API Token (the Cardputer uses these)\nwigle_name=\nwigle_token=\n");
+              "# From wigle.net/account: API Name and API Token\nwigle_name=\nwigle_token=\n");
       f.close();
     }
-    tell("Fill in config.txt in the card's biscuit folder:");
-    tell("Wi-Fi name, password and your WDGWars key.");
-    tell("The one from your Cardputer's card works as it is.");
-    return;
-  }
+    tell("There was no config.txt, so I made an empty one");
+    tell("in the card's biscuit folder.");
+  } else tell("config.txt was found, but something is missing.");
+  tell("Fill in:" + need);
+  return false;
+}
+
+static void fetchTurf() {
+  if (!sdOk) { tell("No SD card"); return; }
+  const Settings conf = readSettings();
+  if (!complete(conf, false)) return;
+  const std::string& key = conf.key;
+  File f;
   // The area the map covers, at most 8 by 8 degrees.
   double box[4] = {-87.7, 24.35, -79.9, 31.1};
   mapFile = SD.open(MAP);
@@ -736,20 +934,10 @@ static void fetchTurf() {
   if (mapFile && m.open() && m.east - m.west <= 8 && m.north - m.south <= 8) { box[0] = m.west; box[1] = m.south; box[2] = m.east; box[3] = m.north; }
   if (mapFile) mapFile.close();
 
-  tell("Joining " + mp::plain(ssid.data(), ssid.size()));
-  WiFi.mode(WIFI_STA);
-  WiFi.begin(ssid.c_str(), pass.c_str());
-  for (const uint32_t t = millis(); WiFi.status() != WL_CONNECTED; delay(50)) {
-    if (buttonTapped()) { tell("Cancelled"); return; }
-    if (millis() - t > 30000) { tell("Could not join. Check the name and password,"); tell("and that it is a 2.4 GHz network."); return; }
-  }
-  configTime(0, 0, "pool.ntp.org", "time.google.com");  // certificates need the date
-  for (const uint32_t t = millis(); time(nullptr) < 1700000000; delay(50)) {
-    if (buttonTapped()) { tell("Cancelled"); return; }
-    if (millis() - t > 20000) { tell("Joined, but could not get the time"); return; }
-  }
+  if (!goJoin(conf)) return;
   tell("Asking WDGWars");
   Sink all;
+  all.progress = [](size_t n) { tell("Downloading: " + std::to_string(n / 1024) + " KB", true); return !buttonTapped(); };
   char path[140];
   snprintf(path, sizeof(path), "/api/member-territories?compact=1&slim=1&zoom=8&bbox=%.2f,%.2f,%.2f,%.2f", box[0], box[1], box[2], box[3]);
   const int code = get(path, key, all);
@@ -785,9 +973,262 @@ static void fetchTurf() {
   prefs.putBool("turf", true);
 }
 
-static void tapPage(int x, int y) {
+// Sends one file as a form. Returns the HTTP status, 0 for no answer, -1 if cancelled.
+static int post(const char* host, const char* path, const std::string& auth, const std::string& file, const std::string& label, std::string& body) {
+  File f = SD.open(file.c_str());
+  if (!f) return 0;
+  const size_t size = f.size();
+  const std::string name = file.substr(file.rfind('/') + 1), mark = "----BiscuitManagerTab5c41a";
+  const std::string head = "--" + mark + "\r\nContent-Disposition: form-data; name=\"file\"; filename=\"" + name + "\"\r\nContent-Type: text/csv\r\n\r\n";
+  const std::string tail = "\r\n--" + mark + "--\r\n";
+  NetworkClientSecure net;
+  net.setCACertBundle(caStart, caEnd - caStart);
+  net.setTimeout(20000);
+  if (!net.connect(host, 443)) { f.close(); return 0; }
+  const std::string req = std::string("POST ") + path + " HTTP/1.1\r\nHost: " + host + "\r\nUser-Agent: BiscuitManagerTab5/" + VERSION +
+                          "\r\nAccept: application/json\r\n" + auth + "\r\nContent-Type: multipart/form-data; boundary=" + mark +
+                          "\r\nContent-Length: " + std::to_string(head.size() + size + tail.size()) + "\r\nConnection: close\r\n\r\n";
+  auto put = [&](const uint8_t* d, size_t n) {
+    const uint32_t from = millis();
+    while (n) {
+      const size_t w = net.write(d, n);
+      d += w;
+      n -= w;
+      if (!w) { if (!net.connected() || millis() - from > 20000) return false; delay(10); }
+    }
+    return true;
+  };
+  bool ok = put((const uint8_t*)req.data(), req.size()) && put((const uint8_t*)head.data(), head.size());
+  static uint8_t buf[4096];
+  uint32_t shown = 0;
+  for (size_t sent = 0; ok && sent < size;) {
+    const size_t n = f.read(buf, std::min(sizeof(buf), size - sent));
+    if (!n || !put(buf, n)) { ok = false; break; }
+    sent += n;
+    if (millis() - shown > 400) { shown = millis(); tell(label + ": " + std::to_string(sent * 100ull / size) + "%", true); }
+    if (buttonTapped()) { f.close(); net.stop(); return -1; }
+  }
+  f.close();
+  if (ok) ok = put((const uint8_t*)tail.data(), tail.size());
+  tell(label + ": waiting for the answer", true);
+  std::string r;
+  for (const uint32_t from = millis(); millis() - from < 60000 && r.size() < 3000;) {
+    if (net.available()) r += (char)net.read();
+    else if (!net.connected()) break;
+    else delay(10);
+  }
+  net.stop();
+  const size_t cut = r.find("\r\n\r\n");
+  body = cut == std::string::npos ? "" : r.substr(cut + 4);
+  return mc::httpStatus(r);
+}
+
+struct DriveFile { std::string name; uint32_t size; };
+static std::vector<DriveFile> listDrives() {  // newest first
+  std::vector<DriveFile> v;
+  Card lock;
+  File dir = sdOk ? SD.open(DIR) : File();
+  while (File f = dir ? dir.openNextFile() : File()) {
+    const std::string n = f.name(), base = n.substr(n.rfind('/') + 1);  // npos + 1 is 0
+    if (base.compare(0, 6, "drive_") == 0 && base.size() > 4 && base.compare(base.size() - 4, 4, ".csv") == 0 && f.size() > 400) v.push_back({base, (uint32_t)f.size()});
+    f.close();
+  }
+  std::sort(v.begin(), v.end(), [](const DriveFile& a, const DriveFile& b) { return a.name > b.name; });
+  return v;
+}
+
+static void uploadAll() {
+  static const char* SENT = "/biscuit/uploaded.txt";  // the same list the Cardputer keeps
+  if (!sdOk) { tell("No SD card"); return; }
+  const Settings conf = readSettings();
+  if (!complete(conf, true)) return;
+  std::vector<DriveFile> files = listDrives();
+  std::reverse(files.begin(), files.end());
+  std::vector<std::string> done;
+  if (SD.exists(SENT)) {
+    File f = SD.open(SENT);
+    while (f && f.available()) { String l = f.readStringUntil('\n'); l.trim(); done.emplace_back(l.c_str()); }
+    if (f) f.close();
+  }
+  auto isNew = [&](const char* id, const DriveFile& f) { return std::find(done.begin(), done.end(), std::string(id) + " " + f.name) == done.end(); };
+  const bool wdg = !conf.key.empty(), wigle = !conf.wigleName.empty() && !conf.wigleToken.empty();
+  size_t todo = 0;
+  for (const DriveFile& f : files) todo += (wdg && isNew("wdg", f)) + (wigle && isNew("wigle", f));
+  if (!todo) { tell(files.empty() ? "No drives on this card" : "Everything is uploaded already"); return; }
+  if (!goJoin(conf)) return;
+  int sent = 0;
+  bool failed = false;
+  auto service = [&](const char* id, const char* label, const char* host, const char* path, const std::string& auth) {
+    for (const DriveFile& f : files) {
+      if (!isNew(id, f)) continue;
+      const std::string what = std::string(label) + ", " + driveTitle(f.name);
+      tell(what + ": 0%");
+      std::string body;
+      const int code = post(host, path, auth, std::string(DIR) + "/" + f.name, what, body);
+      Serial.printf("%s answered %d: %.200s\n", label, code, body.c_str());
+      if (code == -1) return false;
+      const bool ok = !strcmp(id, "wdg") ? code == 200 || code == 201 || code == 202 || code == 409
+                                         : code == 200 && body.find("\"success\":true") != std::string::npos;
+      if (ok) {
+        ++sent;
+        tell(what + ": sent", true);
+        File m = SD.open(SENT, FILE_APPEND);
+        if (m) { m.println((std::string(id) + " " + f.name).c_str()); m.close(); }
+        continue;
+      }
+      failed = true;
+      tell(std::string(label) + (code == 401 || code == 403 ? " refused the key" : code == 429 ? " says wait. Try again later"
+                                 : code == 0 ? " did not answer" : " answered with error " + std::to_string(code)), true);
+      break;  // the rest would most likely fail the same way
+    }
+    return true;
+  };
+  bool go = true;
+  if (wdg) go = service("wdg", "WDGWars", "wdgwars.pl", "/api/v2/upload-csv", "X-API-Key: " + conf.key);
+  if (go && wigle) go = service("wigle", "WiGLE", "api.wigle.net", "/api/v2/file/upload",
+                                std::string("Authorization: Basic ") + base64::encode(String((conf.wigleName + ":" + conf.wigleToken).c_str())).c_str());
+  tell(!go ? std::string("Cancelled") : std::to_string(sent) + (sent == 1 ? " upload done" : " uploads done") + (failed ? ", the rest did not go" : ""));
+}
+
+// ------------------------------------------------------- live territory -----
+// Over a phone hotspot: asks for the ground around you every five minutes.
+enum { LIVE_OFF, LIVE_JOINING, LIVE_GOOD, LIVE_NO_WIFI, LIVE_NO_ANSWER, LIVE_BAD_KEY, LIVE_NO_SETTINGS };
+static std::atomic<int> liveState{LIVE_OFF};
+static std::atomic<uint32_t> liveAt{0};
+static double livePlace[2] = {0, 0};  // guarded by foundLock
+
+static void liveTask(void*) {
+  static const uint32_t EVERY = 300000;
+  bool started = false, clock = false;
+  double from[2] = {999, 999};
+  for (;;) {
+    delay(1000);
+    if (!liveOn) {
+      if (started) { WiFi.disconnect(); started = false; }  // the link to the radio chip stays up for Bluetooth
+      liveState = LIVE_OFF;
+      from[0] = 999;
+      continue;
+    }
+    double at[2];
+    portENTER_CRITICAL(&foundLock);
+    memcpy(at, livePlace, sizeof(at));
+    portEXIT_CRITICAL(&foundLock);
+    if (radio != 1 || !sdOk || !at[0] || fresh_.load()) continue;
+    const bool moved = fabs(at[0] - from[0]) > 0.25 || fabs(at[1] - from[1]) > 0.25;
+    if (!moved && millis() - liveAt < EVERY) continue;
+    const Settings c = readSettings();
+    if (c.key.empty() || (c.spotSsid.empty() && c.ssid.empty())) { liveState = LIVE_NO_SETTINGS; delay(20000); continue; }
+    if (WiFi.status() != WL_CONNECTED) {
+      if (liveState != LIVE_GOOD) liveState = LIVE_JOINING;
+      WiFi.mode(WIFI_STA);
+      started = true;
+      const std::pair<std::string, std::string> nets[2] = {{c.spotSsid, c.spotPass}, {c.ssid, c.pass}};
+      for (const auto& n : nets) {
+        if (n.first.empty() || WiFi.status() == WL_CONNECTED) continue;
+        WiFi.begin(n.first.c_str(), n.second.c_str());
+        for (int i = 0; i < 150 && liveOn && WiFi.status() != WL_CONNECTED; ++i) delay(100);
+        if (WiFi.status() != WL_CONNECTED) { WiFi.disconnect(); delay(300); }
+      }
+      if (WiFi.status() != WL_CONNECTED) { liveState = LIVE_NO_WIFI; for (int i = 0; i < 45 && liveOn; ++i) delay(1000); continue; }
+    }
+    if (!clock) {
+      configTzTime(ZONE, "pool.ntp.org", "time.google.com");
+      for (int i = 0; i < 100 && time(nullptr) < 1700000000; ++i) delay(100);
+      clock = time(nullptr) > 1700000000;
+      if (!clock) { liveState = LIVE_NO_ANSWER; continue; }
+    }
+    Fresh* n = new Fresh();
+    n->west = at[1] - 0.6; n->east = at[1] + 0.6; n->south = at[0] - 0.5; n->north = at[0] + 0.5;
+    char path[140];
+    snprintf(path, sizeof(path), "/api/member-territories?compact=1&slim=1&zoom=8&bbox=%.2f,%.2f,%.2f,%.2f", n->west, n->south, n->east, n->north);
+    Sink all;
+    const int code = get(path, c.key, all);
+    const char* wrong = code == 200 ? n->turf.parse(all.data.data(), all.data.size()) : "no answer";
+    Serial.printf("Live territory: %d, %u bytes, %s\n", code, (unsigned)all.data.size(), wrong ? wrong : "good");
+    if (wrong) {
+      delete n;
+      liveState = code == 401 || code == 403 ? LIVE_BAD_KEY : LIVE_NO_ANSWER;
+      for (int i = 0; i < (code == 401 || code == 403 || code == 429 ? 600 : 60) && liveOn; ++i) delay(1000);
+      continue;
+    }
+    from[0] = at[0]; from[1] = at[1];
+    liveAt = millis();
+    liveState = LIVE_GOOD;
+    fresh_ = n;  // the map task takes it from here
+  }
+}
+static std::string liveText() {
+  switch (liveState.load()) {
+    case LIVE_JOINING: return "joining";
+    case LIVE_GOOD: { const uint32_t m = (millis() - liveAt) / 60000; return m ? std::to_string(m) + " min ago" : std::string("just now"); }
+    case LIVE_NO_WIFI: return "no hotspot";
+    case LIVE_NO_ANSWER: return "no answer";
+    case LIVE_BAD_KEY: return "key refused";
+    case LIVE_NO_SETTINGS: return "fill in config.txt";
+    default: return haveMe ? "starting" : "waits for GPS";
+  }
+}
+
+static std::vector<DriveFile> drives;
+static size_t drivesTop = 0;
+
+static void filterRecap() {
+  recapView.shown.clear();
+  recapView.top = 0;
+  for (uint32_t i = 0; i < recap.entries.size(); ++i) if (ui::passes(recap.entries[i], recapView.filter)) recapView.shown.push_back(i);
+}
+static bool inside(const ui::Rect& r, int x, int y) { return x >= r.x && y >= r.y && x < r.x + r.w && y < r.y + r.h; }
+
+static void tapDrives(int x, int y) {
+  static const size_t N = 7;
+  for (int i = 0; i < (int)N; ++i)
+    if (inside(ui::row(i), x, y) && drivesTop + i < drives.size()) {
+      const DriveFile& d = drives[drivesTop + i];
+      openRecap({std::string(DIR) + "/" + d.name}, driveTitle(d.name));
+      return;
+    }
+  for (int i = 0; i < 3; ++i) if (inside(ui::foot(i, 3), x, y)) {
+    if (i == 0) drivesTop = drivesTop > N ? drivesTop - N : 0;
+    else if (i == 1) { if (drivesTop + N < drives.size()) drivesTop += N; }
+    else page = MAP_PAGE;
+  }
+}
+static void tapRecap(int x, int y) {
   int hit = -1;
-  for (int i = 0; i < 8; ++i) if (ui::row(i).has(x, y) && y >= ui::row(i).y && y < ui::row(i).y + ui::row(i).h) hit = i;
+  for (int i = 0; i < 5; ++i) if (inside(ui::foot(i, 5), x, y)) hit = i;
+  if (hit == 4) { page = MAP_PAGE; return; }
+  if (recapState != READY) return;
+  if (hit >= 0 && hit < 3) { recapView.tab = hit; if (hit == 2 && recapView.shown.empty()) filterRecap(); return; }
+  if (hit == 3) {
+    if (driving || recapPoints.empty()) return;
+    pointCount = std::min(recapPoints.size(), POINTS_MAX);
+    if (points) memcpy(points, recapPoints.data(), pointCount * sizeof(ui::Point)); else pointCount = 0;
+    route = recapRoute;
+    // Fit the whole drive on the screen.
+    uint32_t x0 = UINT32_MAX, y0 = UINT32_MAX, x1 = 0, y1 = 0;
+    for (const ui::Point& p : recapPoints) { x0 = std::min(x0, p.x); x1 = std::max(x1, p.x); y0 = std::min(y0, p.y); y1 = std::max(y1, p.y); }
+    view.at.x = x0 + (x1 - x0) / 2;
+    view.at.y = y0 + (y1 - y0) / 2;
+    view.zoom = 16;
+    while (view.zoom > mp::MIN_ZOOM && ((x1 - x0) >> mp::shift(view.zoom) > 860 || (y1 - y0) >> mp::shift(view.zoom) > 620)) --view.zoom;
+    follow = false;
+    page = MAP_PAGE;
+    say("Showing " + recapView.title);
+    return;
+  }
+  if (recapView.tab != 2) return;
+  if (inside(ui::FILTER, x, y)) { recapView.filter = (recapView.filter + 1) % 5; filterRecap(); }
+  else if (inside(ui::UP, x, y)) recapView.top = recapView.top > ui::LIST_ROWS ? recapView.top - ui::LIST_ROWS : 0;
+  else if (inside(ui::DOWN, x, y) && recapView.top + ui::LIST_ROWS < recapView.shown.size()) recapView.top += ui::LIST_ROWS;
+}
+
+static void tapPage(int x, int y) {
+  if (page == DRIVES_PAGE) { tapDrives(x, y); return; }
+  if (page == RECAP_PAGE) { tapRecap(x, y); return; }
+
+  int hit = -1;
+  if (page == PAIR_PAGE) { for (int i = 0; i < 8; ++i) if (inside(ui::row(i), x, y)) hit = i; }
+  else for (int i = 0; i < 12; ++i) if (inside(ui::cell(i), x, y)) hit = i;
   if (hit < 0) return;
   if (page == PAIR_PAGE) {
     if (hit < (int)choices.size()) {
@@ -817,8 +1258,14 @@ static void tapPage(int x, int y) {
     turfOn = !turfOn;
     xSemaphoreGive(slotLock);
     prefs.putBool("turf", turfOn);
-  } else if (hit == 5 && !driving) goOnline();
-  else if (hit == 6 && !driving) {
+  } else if (hit == 5) {
+    liveOn = !liveOn;
+    prefs.putBool("live", liveOn);
+  } else if (hit == 6 && !driving) goOnline(GET_TURF);
+  else if (hit == 7 && !driving) goOnline(UPLOAD);
+  else if (hit == 8) { drives = listDrives(); drivesTop = 0; page = DRIVES_PAGE; }
+  else if (hit == 9) { if (recapState != NOTHING) page = RECAP_PAGE; }
+  else if (hit == 10 && !driving) {
     const esp_partition_t* p = otherApp();
     if (p && esp_ota_set_boot_partition(p) == ESP_OK) {  // checks the whole app first
       savePlace();
@@ -827,7 +1274,61 @@ static void tapPage(int x, int y) {
     }
     say("SquachWatch was not found");
     page = MAP_PAGE;
-  } else if (hit == 7) page = MAP_PAGE;
+  } else if (hit == 11) page = MAP_PAGE;
+}
+
+static void drawPage() {
+  std::vector<std::pair<std::string, std::string>> rows;
+  if (page == MENU_PAGE) {
+    const uint64_t a = target;
+    rows = {{"Pair bridge", a ? NimBLEAddress(a, targetType.load()).toString() : "None"},
+            {"Start by itself", autoStart ? "On" : "Off"},
+            {"Brightness", LEVEL_NAMES[level]},
+            {"Map colors", theme ? "Day" : "Night"},
+            {"Team territory", turf.empty() ? "None yet" : turfOn ? "On" : "Off"},
+            {"Live territory", liveOn ? "On: " + liveText() : "Off. Uses the hotspot in config.txt"},
+            {"Get new territory", driving ? "Stop the drive first" : turf.empty() ? "Needs Wi-Fi" : std::string("Have ") + std::string(turf.through).substr(0, 16)},
+            {"Upload drives", driving ? "Stop the drive first" : "To WDGWars and WiGLE"},
+            {"Saved drives", "Recaps and maps"},
+            {"Last recap", recapState == NOTHING ? "None yet" : recapView.title},
+            {"Back to SquachWatch", driving ? "Stop the drive first" : otherApp() ? "" : "Not found"},
+            {"Close", ""}};
+    ui::menu(mapCanvas, rows, (std::string("Biscuit Manager for Tab5 ") + VERSION + ". Unofficial.").c_str());
+    return;
+  }
+  if (page == DRIVES_PAGE) {
+    char t[32];
+    for (size_t i = drivesTop; i < drives.size() && i < drivesTop + 7; ++i) {
+      snprintf(t, sizeof(t), "%.1f MB", drives[i].size / 1e6);
+      rows.push_back({driveTitle(drives[i].name), t});
+    }
+    ui::page(mapCanvas, drives.empty() ? "No saved drives" : "Saved drives", rows, "");
+    ui::feet(mapCanvas, {"NEWER", "OLDER", "CLOSE"});
+    return;
+  }
+  if (page == RECAP_PAGE) {
+    if (recapState == READY) {
+      recapView.turf = recapTurf;
+      recapView.canMap = !driving;
+      ui::recap(mapCanvas, recap, recapView);
+    } else {
+      ui::page(mapCanvas, recapView.title.c_str(), {{"Reading the drive", std::to_string(recapPercent.load()) + "%"}}, "");
+      ui::feet(mapCanvas, {"", "", "", "", "CLOSE"});
+    }
+    return;
+  }
+  Found f[8];
+  portENTER_CRITICAL(&foundLock);
+  memcpy(f, found, sizeof(f));
+  portEXIT_CRITICAL(&foundLock);
+  choices.clear();
+  for (const Found& x : f) if (x.addr && millis() - x.at < 6000) choices.push_back(x);
+  std::sort(choices.begin(), choices.end(), [](const Found& a, const Found& b) { return a.addr < b.addr; });  // rows stay put
+  if (choices.size() > 5) choices.resize(5);
+  for (const Found& x : choices) rows.push_back({NimBLEAddress(x.addr, x.type).toString(), std::to_string(x.rssi) + " dBm"});
+  if (choices.empty()) rows.push_back({"Looking for bridges...", ""});
+  rows.push_back({"Cancel", ""});
+  ui::page(mapCanvas, "Pick your bridge", rows, "Nodes show up too. The bridge has the address you used before. Close the phone app first.");
 }
 
 static void tap(int x, int y) {
@@ -937,21 +1438,25 @@ void setup() {
   lgfx::i2c::bitOn(I2C, EXP2, EXP_OUT, WLAN_POWER, 100000);
   const uint32_t powered = millis();
   mountSd();
-  if (prefs.getBool("online", false)) {
-    prefs.putBool("online", false);  // once only, whatever happens
+  setenv("TZ", ZONE, 1);
+  tzset();
+  if ((job = prefs.getInt("job", NO_JOB)) != NO_JOB) {
+    prefs.putInt("job", NO_JOB);  // once only, whatever happens
     while (millis() - powered < 1500) delay(10);
-    fetchTurf();
+    if (job == UPLOAD) uploadAll(); else { job = GET_TURF; fetchTurf(); }
     WiFi.disconnect(true);
-    ui::online(mapCanvas, report, true);
+    ui::online(mapCanvas, JOB_NAMES[job], report, true);
     show(mapCanvas, 0);
     while (!buttonTapped()) delay(20);
     SD.end();
     ESP.restart();
   }
+  liveOn = prefs.getBool("live", false);
   ui::side(sideCanvas, state());
   show(sideCanvas, ui::MAP_W);
   while (millis() - powered < 1500) delay(10);
   xTaskCreatePinnedToCore(bleTask, "bridge", 12288, nullptr, 2, nullptr, 0);
+  xTaskCreatePinnedToCore(liveTask, "live", 16384, nullptr, 1, nullptr, 0);
   xTaskCreatePinnedToCore(mapTask, "map", 16384, nullptr, 1, nullptr, 0);
   Serial.printf("Ready: %d map blocks, %lu devices, %u kB free, %u kB of it fast\n", slotCount, (unsigned long)seen.slots(),
                 (unsigned)(ESP.getFreePsram() / 1024), (unsigned)(ESP.getFreeHeap() / 1024));
@@ -973,6 +1478,11 @@ void loop() {
   if (driving && t - placeAt > 600000) { placeAt = t; if (gps.usable(t)) savePlace(); }
   if (t - batteryAt > 500) { batteryAt = t; readBattery(); }
   if (follow && haveMe) view.at = me;
+  if (gps.usable(t)) {
+    portENTER_CRITICAL(&foundLock);
+    livePlace[0] = gps.fix.lat; livePlace[1] = gps.fix.lon;
+    portEXIT_CRITICAL(&foundLock);
+  }
 
   static char lastNote[64] = "", lastTurf[64] = "";
   static bool lastFix = false;

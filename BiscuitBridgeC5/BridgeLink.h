@@ -17,6 +17,7 @@ struct Port {
   virtual bool notify(const uint8_t* data, size_t len) = 0;  // false = try again later
   virtual size_t room() = 0;                                 // bytes per notification
   virtual void log(const char* line) = 0;
+  virtual std::string nodeStats() { return ""; }            // role,heard,kept,drops;...
 };
 
 // Skips repeats: a device is sent again if clearly stronger, or after a while.
@@ -190,7 +191,10 @@ class Link {
     if (cmd.empty() || cmd.size() > 24) return;
     p_.log(("App: " + cmd).c_str());  // arguments are not logged: some carry WiFi passwords
 
-    if (cmd == "stopscan") {
+    if (cmd == "nodestats") {  // only the Tab5 manager asks
+      const std::string s = p_.nodeStats();
+      line(s.empty() ? "RSP:nodestats:ERROR:unsupported" : "NODES:1:" + s);
+    } else if (cmd == "stopscan") {
       w24_ = w5_ = ble_ = false;
       line("RSP:stopscan:OK");
       line("STATUS:1:Ready");

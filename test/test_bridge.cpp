@@ -5,7 +5,8 @@
 #include <vector>
 #include "../BiscuitBridgeC5/BridgeLink.h"
 struct Fake : bl::Port {
-  uint32_t t = 0; std::string rx;
+  uint32_t t = 0; std::string rx, stats;
+  std::string nodeStats() override { return stats; }
   uint32_t now() override { return t; }
   size_t room() override { return 240; }
   bool notify(const uint8_t* d, size_t n) override { rx.append((const char*)d, n); return true; }
@@ -35,6 +36,8 @@ int main() {
   w(p, l, "CMD:wardrive:"); assert(!strcmp(l.nodeCommand(0, 1), "wardrive")); assert(n(p, l, B).empty()); assert(n(p, l, A).size());
   w(p, l, "CMD:btwardrive:"); assert(!strcmp(l.nodeCommand(0, 1), "btwardrive")); assert(n(p, l, A).empty()); assert(n(p, l, B).size());
   assert(w(p, l, "CMD:attack:type=deauth") == "RSP:attack:ERROR:unsupported\n");
+  assert(w(p, l, "CMD:nodestats:") == "RSP:nodestats:ERROR:unsupported\n");
+  p.stats = "Node 1 2.4 GHz,9,4,1;Bridge 5 GHz,3,2,0"; assert(w(p, l, "CMD:nodestats:") == "NODES:1:" + p.stats + "\n");
   assert(w(p, l, "CMD:stopscan:") == "RSP:stopscan:OK\nSTATUS:1:Ready\n" && !strcmp(l.nodeCommand(0, 1), "stopscan"));
   w(p, l, "CMD:wardriveall:"); l.onDisconnect(); assert(!strcmp(l.nodeCommand(0, 1), "stopscan"));
   // two nodes share the work; a lone node, in either slot, does all of it

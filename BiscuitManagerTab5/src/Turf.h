@@ -141,6 +141,36 @@ class Turf {
     return nullptr;
   }
 
+  // Puts newer data for one area in place of the old. Returns whether anything changed.
+  bool merge(const Turf& n, double west, double south, double east, double north) {
+    if (fabs(n.step - step) > 1e-9 && !cells.empty()) return false;
+    step = n.step;
+    const int32_t w = (int32_t)ceil(west / step - 1e-6), e = (int32_t)floor(east / step + 1e-6) - 1;
+    const int32_t s = (int32_t)ceil(south / step - 1e-6), t = (int32_t)floor(north / step + 1e-6) - 1;
+    auto inside = [&](const Cell& c) { return c.lng >= w && c.lng <= e && c.lat >= s && c.lat <= t; };
+    std::vector<uint32_t> to(n.teams.size());
+    bool changed = false;
+    for (size_t i = 0; i < n.teams.size(); ++i) {
+      size_t k = 0;
+      while (k < teams.size() && teams[k].id != n.teams[i].id) ++k;
+      if (k == teams.size()) teams.push_back(n.teams[i]);
+      else if (teams[k].color != n.teams[i].color || strcmp(teams[k].name, n.teams[i].name)) { teams[k] = n.teams[i]; changed = true; }
+      to[i] = (uint32_t)k;
+    }
+    std::vector<Cell> next;
+    for (const Cell& c : cells) if (!inside(c)) next.push_back(c);
+    for (Cell c : n.cells) if (inside(c)) { c.team = to[c.team]; next.push_back(c); }
+    std::sort(next.begin(), next.end(), before);
+    changed |= next.size() != cells.size();
+    for (size_t i = 0; !changed && i < next.size(); ++i)
+      changed = next[i].lat != cells[i].lat || next[i].lng != cells[i].lng || next[i].team != cells[i].team || next[i].count != cells[i].count;
+    memcpy(through, n.through, sizeof(through));
+    if (!changed) return false;
+    cells.swap(next);
+    finish();
+    return true;
+  }
+
   std::string save() const {
     std::string s = "BTURF1\n";
     const uint32_t h[4] = {(uint32_t)teams.size(), (uint32_t)cells.size(), mine, (uint32_t)lround(step * 1e6)};

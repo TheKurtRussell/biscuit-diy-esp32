@@ -53,9 +53,10 @@ static std::atomic<bool> pairing{false};
 static portMUX_TYPE timeLock = portMUX_INITIALIZER_UNLOCKED;
 static char timeSync[64] = "";
 
-static void queueTo(QueueHandle_t q, EventType type, const void* d, size_t n) {
+static void queueTo(QueueHandle_t q, EventType type, const void* d, size_t n, uint8_t from = 0) {
   Event e;
   e.type = type;
+  e.mac[0] = from;  // which node, for its lines
   e.len = (uint16_t)(n > sizeof(e.data) ? sizeof(e.data) : n);
   if (e.len) memcpy(e.data, d, e.len);
   if (xQueueSend(q, &e, 0) != pdTRUE) ++lost;
@@ -73,6 +74,7 @@ struct EspPort : bl::Port {
     return mtu > 23 ? mtu - 3 : 20;
   }
   bool notify(const uint8_t* d, size_t n) override { return phone != 0xFFFF && rspChr->notify(d, n, phone); }
+  std::string nodeStats() override;
   void log(const char* s) override { Serial.printf("[%lu] %s\n", (unsigned long)millis(), s); }
 };
 static EspPort port;
@@ -111,7 +113,7 @@ struct Node {
   std::atomic<bool> askTime{false};
   char acked[24] = "";    // last command the node answered; written by the Bluetooth task
   uint32_t sentAt = 0, retryAt = 0;
-  std::atomic<uint32_t> records{0};
+  std::atomic<uint32_t> records{0}, kept{0}, drops{0};
 };
 static Node nodes[NODES];
 static Preferences prefs;
@@ -163,8 +165,25 @@ static void nodeLine(Node& n, const char* s, size_t len) {
     n.askTime = true;
   } else if (len > 5 && !memcmp(s, "DATA:", 5)) {
     ++n.records;
-    queueTo(dataQ, EV_NODE_LINE, s, len);
+    queueTo(dataQ, EV_NODE_LINE, s, len, (uint8_t)(&n - nodes));
   }
+}
+
+// What each board did since the bridge started, for the Tab5 manager.
+static uint32_t ownHeard = 0, ownKept = 0;  // only loop() uses these
+std::string EspPort::nodeStats() {
+  std::string s;
+  char b[64];
+  for (int i = 0; i < NODES; ++i) {
+    const Node& n = nodes[i];
+    if (!n.addr) continue;
+    const char* doing = !n.up ? "away" : !strcmp(n.acked, "wardrive") ? "2.4 GHz" : !strcmp(n.acked, "btwardrive") ? "Bluetooth"
+                      : !strcmp(n.acked, "wardriveall") ? "2.4 GHz + BT" : "idle";
+    snprintf(b, sizeof(b), "Node %d %s,%lu,%lu,%lu;", i + 1, doing, (unsigned long)n.records, (unsigned long)n.kept, (unsigned long)n.drops);
+    s += b;
+  }
+  snprintf(b, sizeof(b), "Bridge %s,%lu,%lu,0", app.wifi5() ? "5 GHz" : "idle", (unsigned long)ownHeard, (unsigned long)ownKept);
+  return s + b;
 }
 
 static bool nodeWrite(Node& n, const char* text) {
@@ -174,6 +193,7 @@ static bool nodeWrite(Node& n, const char* text) {
 static void nodeDrop(Node& n) {
   if (n.up.exchange(false)) {
     --nodesUp;
+    ++n.drops;
     note("Node %d disconnected", (int)(&n - nodes) + 1);
   }
   if (n.client && n.client->isConnected()) n.client->disconnect();
@@ -372,7 +392,11 @@ static void pump() {
   for (int i = 0; i < NODES; ++i) wanted[i] = app.nodeCommand(i, up);
   bridgeBle = app.ble() && up == 0;
   for (int i = 0; i < 20 && xQueueReceive(dataQ, &e, 0) == pdTRUE; ++i) {
-    if (e.type == EV_NODE_LINE) app.fromNode(std::string(e.data, e.len));
+    if (e.type == EV_NODE_LINE) {
+      const uint32_t before = app.sent();
+      app.fromNode(std::string(e.data, e.len));
+      nodes[e.mac[0] % NODES].kept += app.sent() - before;
+    }
     else app.bt(e.mac, e.data, e.rssi);
   }
   app.tick();
@@ -399,11 +423,14 @@ static void scanChannel(uint8_t ch) {
   if (WiFi.scanNetworks(true, true, PASSIVE_SCAN, DWELL_MS, ch) == WIFI_SCAN_FAILED) { delay(5); pump(); return; }
   int found;
   while ((found = WiFi.scanComplete()) == WIFI_SCAN_RUNNING) { pump(); delay(5); }
+  const uint32_t before = app.sent();
+  if (found > 0) ownHeard += found;
   for (int i = 0; i < found; ++i) {
     uint8_t mac[6];
     if (WiFi.BSSID(i, mac))
       app.ap(mac, WiFi.SSID(i).c_str(), WiFi.channel(i), WiFi.RSSI(i), authLabel(WiFi.encryptionType(i)));
   }
+  ownKept += app.sent() - before;
   WiFi.scanDelete();
   pump();
 }
@@ -429,7 +456,7 @@ void setup() {
   Serial.begin(115200);
   Serial.setTxTimeoutMs(0);  // never wait for a computer that is not there
   delay(300);
-  Serial.println("\n=== Biscuit-compatible bridge for XIAO ESP32-C5, build 0.1.3 ===");
+  Serial.println("\n=== Biscuit-compatible bridge for XIAO ESP32-C5, build 0.1.4 ===");
   pinMode(LED_PIN, OUTPUT);
   pinMode(PAIR_PIN, INPUT_PULLUP);
   for (auto& w : wanted) w = "stopscan";
