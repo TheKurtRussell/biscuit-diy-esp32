@@ -12,7 +12,8 @@
 1. (done, all passed 2026-12-29 except the GPS, not there yet) Tab5 check: proves radio, bridge, GPS (Unit GPS v1.1 on Port A), SD card and battery on the real board.
 2. (built, 0.1.0) Manager: same logic as `BiscuitManagerADV/ManagerCore.h`, touch screen, live map with new networks, WiGLE files.
 3. (built, 0.2.0) WDGWars team territory: fetched at home with the key in config.txt, used offline.
-4. Saved drives: list, map, search, upload. Opens the Cardputer's files too.
+4. (built, 0.3.0) Live territory over a hotspot, recap after a drive, saved drives, uploads. Bridge 0.1.4 adds numbers per board.
+5. MeshCore: nodes on the map and to WDGWars, then messages. Uses the Tab5 keyboard (I2C 0x6D, SDA 0, SCL 1, INT 50); an on-screen keyboard is an option, off by default.
 
 **Map:** tiles on the SD card, made from open map data, Florida first. OpenStreetMap's own tile server does not allow offline use.
 

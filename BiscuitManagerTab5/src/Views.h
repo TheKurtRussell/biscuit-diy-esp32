@@ -331,7 +331,7 @@ template <class S> void recap(S& c, const rc::Recap& d, const RecapView& v) {
       snprintf(t, sizeof(t), "2.4 GHz %s   5 GHz %s", count(n, d.count[0]), count(m, d.count[1]));
       text(c, t, 504, 304, &t9, 0xD5DCE3u);
     } else {
-      const char* h[] = {"heard", "new", "drops"};
+      const char* h[] = {"heard", "sent", "drops"};
       for (int i = 0; i < 3; ++i) text(c, h[i], 772 + i * 80, 204, &t9, DIM, lgfx::v1::textdatum_t::middle_right);
       for (size_t i = 0; i < d.boards.size() && i < 5; ++i) {
         const rc::Board& b = d.boards[i];

@@ -67,7 +67,7 @@ static std::atomic<uint8_t> targetType{0};
 static std::atomic<bool> linked{false}, driving{false}, timeAsked{false};
 static std::atomic<int> acked{-1}, radio{0};  // acked: 1 scanning, 0 stopped. radio: 1 on, -1 failed
 static std::atomic<uint32_t> lastLine{0}, lostLines{0}, linkDrops{0};
-static std::atomic<bool> askBoards{false};
+static std::atomic<bool> askBoards{false}, oldBridge{false};  // oldBridge: before 0.1.4, has no board numbers
 static char timeReply[48] = "";  // guarded by foundLock
 static NimBLEClient* client = nullptr;
 static NimBLERemoteCharacteristic* cmdChr = nullptr;
@@ -141,6 +141,7 @@ static bool connectBridge() {
     return false;
   }
   lastLine = millis();
+  oldBridge = false;
   linked = true;
   Serial.printf("Bridge connected, packet size %u\n", client->getMTU());
   return true;
@@ -618,6 +619,7 @@ static void readBridge() {
     else if (s == "RSP:wardriveall:OK") acked = 1;
     else if (s == "RSP:stopscan:OK") acked = 0;
     else if (s.compare(0, 13, "TIME:REQUEST:") == 0) timeAsked = true;
+    else if (s.compare(0, 20, "RSP:nodestats:ERROR:") == 0) oldBridge = true;
     else if (driving && s.compare(0, 6, "NODES:") == 0) {
       std::vector<rc::Board> b;
       if (!rc::parseNodes(s, b)) continue;
@@ -630,7 +632,7 @@ static void readBridge() {
     }
   }
   static uint32_t askedAt = 0;
-  if (driving && linked && acked == 1 && millis() - askedAt > (tally.empty() ? 5000u : 15000u)) { askedAt = millis(); askBoards = true; }
+  if (driving && linked && !oldBridge && acked == 1 && millis() - askedAt > (tally.empty() ? 5000u : 15000u)) { askedAt = millis(); askBoards = true; }
 }
 
 // Follows the position and draws the route behind it.
@@ -1121,6 +1123,7 @@ static void liveTask(void*) {
     if (WiFi.status() != WL_CONNECTED) {
       if (liveState != LIVE_GOOD) liveState = LIVE_JOINING;
       WiFi.mode(WIFI_STA);
+      WiFi.setAutoReconnect(false);  // a lost hotspot must not keep the radio busy
       started = true;
       const std::pair<std::string, std::string> nets[2] = {{c.spotSsid, c.spotPass}, {c.ssid, c.pass}};
       for (const auto& n : nets) {
@@ -1165,7 +1168,7 @@ static std::string liveText() {
     case LIVE_NO_ANSWER: return "no answer";
     case LIVE_BAD_KEY: return "key refused";
     case LIVE_NO_SETTINGS: return "fill in config.txt";
-    default: return haveMe ? "starting" : "waits for GPS";
+    default: return "starting";
   }
 }
 
@@ -1213,7 +1216,7 @@ static void tapRecap(int x, int y) {
     while (view.zoom > mp::MIN_ZOOM && ((x1 - x0) >> mp::shift(view.zoom) > 860 || (y1 - y0) >> mp::shift(view.zoom) > 620)) --view.zoom;
     follow = false;
     page = MAP_PAGE;
-    say("Showing " + recapView.title);
+    say("Showing " + (recapView.title.compare(0, 7, "Recap: ") ? recapView.title : recapView.title.substr(7)));
     return;
   }
   if (recapView.tab != 2) return;
@@ -1452,6 +1455,8 @@ void setup() {
     ESP.restart();
   }
   liveOn = prefs.getBool("live", false);
+  livePlace[0] = mp::latitude(view.at.y);  // the last known place until the GPS has one
+  livePlace[1] = mp::longitude(view.at.x);
   ui::side(sideCanvas, state());
   show(sideCanvas, ui::MAP_W);
   while (millis() - powered < 1500) delay(10);
