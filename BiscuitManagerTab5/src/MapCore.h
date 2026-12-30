@@ -7,6 +7,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <algorithm>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -249,14 +250,15 @@ class File {
 class Painter {
  public:
   // Draws block (bx, by) of a zoom level. Returns false if the file could not be read.
-  bool block(File& f, int zoom, uint32_t bx, uint32_t by, const Theme& t, uint16_t* px, std::vector<Label>& labels) {
+  bool block(File& f, int zoom, uint32_t bx, uint32_t by, const Theme& t, uint16_t* px, std::vector<Label>& labels,
+             const std::function<void()>& ground = nullptr) {  // ground: paints under the roads
     labels.clear();
     const int z = std::min(zoom - 1, f.maxZoom), d = zoom - 1 - z;
     const int got = f.tile(z, bx >> d, by >> d, raw_);
     if (got < 0) return false;
     out_ = {px, BLOCK, BLOCK, BLOCK};
     std::fill(px, px + BLOCK * BLOCK, rgb(got ? t.land : t.none));
-    if (!got) return true;
+    if (!got) { if (ground) ground(); return true; }
     zoom_ = zoom;
     ox_ = -(float)((bx & ((1u << d) - 1)) * BLOCK);
     oy_ = -(float)((by & ((1u << d) - 1)) * BLOCK);
@@ -289,6 +291,7 @@ class Painter {
       if (g.type == 3) fill(g, rgb(t.water));
       else if (g.type == 2 && (zoom >= 13 || g.kind == "river")) lines(g, zoom >= 15 ? 1.5f : 0.7f, rgb(t.water));
     });
+    if (ground) ground();
     if (zoom >= 16) each(houses, [&](const Feature& g) { if (g.type == 3) fill(g, rgb(t.building)); });
     for (int pass = 0; pass < 4; ++pass)
       each(roads, [&](const Feature& g) {

@@ -11,7 +11,8 @@
 **Steps**
 1. (done, all passed 2026-12-29 except the GPS, not there yet) Tab5 check: proves radio, bridge, GPS (Unit GPS v1.1 on Port A), SD card and battery on the real board.
 2. (built, 0.1.0) Manager: same logic as `BiscuitManagerADV/ManagerCore.h`, touch screen, live map with new networks, WiGLE files.
-3. Saved drives: list, map, search, upload. Opens the Cardputer's files too.
+3. (built, 0.2.0) WDGWars team territory: fetched at home with the key in config.txt, used offline.
+4. Saved drives: list, map, search, upload. Opens the Cardputer's files too.
 
 **Map:** tiles on the SD card, made from open map data, Florida first. OpenStreetMap's own tile server does not allow offline use.
 

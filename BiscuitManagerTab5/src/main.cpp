@@ -315,8 +315,9 @@ static void mapTask(void*) {
     }
     if (todo.zoom < 0) { delay(30); continue; }
     const uint32_t from = millis();
-    const bool ok = painter.block(file, todo.zoom, todo.x, todo.y, (colors & 1) ? mp::DAY : mp::NIGHT, slots[into].px, labels);
-    if (ok && (colors & 2)) turf.paint(todo.zoom, todo.x, todo.y, slots[into].px, labels);
+    const bool ok = painter.block(file, todo.zoom, todo.x, todo.y, (colors & 1) ? mp::DAY : mp::NIGHT, slots[into].px, labels, [&]() {
+      if (colors & 2) turf.paint(todo.zoom, todo.x, todo.y, slots[into].px, labels);
+    });
     if (!ok) {
       if (++failures > 5) { mapOk = false; mapChanged = true; Serial.println("Map file cannot be read"); }
       delay(200);

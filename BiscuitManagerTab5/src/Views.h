@@ -155,7 +155,7 @@ void map(S& c, const mp::Pixels& p, const View& v, const mp::Theme& t, Find find
   }
   if (s.turf[0]) {
     c.setFont(&lgfx::v1::fonts::FreeSansBold12pt7b);
-    const int w = std::min<int>(c.textWidth(s.turf) + 66, 640);
+    const int w = std::min<int>(c.textWidth(s.turf) + 84, 640);
     c.fillRoundRect(20, 20, w, 52, 12, CARD);
     c.fillRoundRect(34, 34, 18, 24, 5, s.turfColor);
     fitted(c, s.turf, 64, 46, w - 78, &lgfx::v1::fonts::FreeSansBold12pt7b, 0xFFFFFFu);
