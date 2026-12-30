@@ -23,20 +23,23 @@
 #include <esp_cache.h>
 #include <esp_ota_ops.h>
 #include <lgfx/v1/platforms/esp32p4/Panel_DSI.hpp>
+#include <mbedtls/md.h>
 #include <miniz.h>
 #include <vector>
 #include "ManagerCore.h"
+#include "Mesh.h"
 #include "Recap.h"
 #include "Turf.h"
 #include "Views.h"
 
-static const char* VERSION = "0.3.0";
+static const char* VERSION = "0.4.0";
 static const char* SVC_UUID = "4fafc201-1fb5-459e-8fcc-c5c9c331914b";
 static const char* CMD_UUID = "beb5483e-36e1-4688-b7f5-ea07361b26a8";
 static const char* RSP_UUID = "beb5483e-36e1-4688-b7f5-ea07361b26a9";
 static const char* DIR = "/biscuit";
 static const char* MAP = "/biscuit/map.pmtiles";
 static const char* TURF = "/biscuit/territory.bin";
+static const char* MESH_LOG = "/biscuit/mesh_nodes.csv";
 static const char* CONFIG = "/biscuit/config.txt";  // the same file the Cardputer uses
 static const uint32_t FILE_MAX = 5000000;  // start a new file here, uploads stay manageable
 static const size_t POINTS_MAX = 120000;
@@ -89,10 +92,112 @@ static void onNotify(NimBLERemoteCharacteristic*, uint8_t* d, size_t n, bool) {
   });
 }
 
+// The MeshCore node, a second connection beside the bridge. It serves one app
+// at a time, so this one is on only while the user wants it.
+static const char *MESH_SVC = "6e400001-b5a3-f393-e0a9-e50e24dcca9e", *MESH_RX = "6e400002-b5a3-f393-e0a9-e50e24dcca9e", *MESH_TX = "6e400003-b5a3-f393-e0a9-e50e24dcca9e";
+struct Packet { uint8_t len; uint8_t d[180]; };
+struct MeshFound { uint64_t addr; uint8_t type; int rssi; uint32_t at; char name[32]; };
+static QueueHandle_t meshIn, meshOut;
+static MeshFound meshFound[6] = {};  // guarded by foundLock
+static std::atomic<bool> meshOn{false}, meshLooking{false}, meshLinked{false};
+static std::atomic<uint64_t> meshTarget{0};
+static std::atomic<uint8_t> meshType{0};
+static std::atomic<uint32_t> meshPin{0}, meshEpoch{0};
+enum { MESH_OK, MESH_BAD_PIN, MESH_ODD };
+static std::atomic<int> meshState{MESH_OK};  // anything but OK: stop trying until it is paired again
+static NimBLEClient* meshClient = nullptr;
+static NimBLERemoteCharacteristic* meshRx = nullptr;
+
+class MeshEvents : public NimBLEClientCallbacks {
+  void onDisconnect(NimBLEClient*, int reason) override { meshLinked = false; Serial.printf("Mesh node disconnected (%d)\n", reason); }
+  void onPassKeyEntry(NimBLEConnInfo& c) override { NimBLEDevice::injectPassKey(c, meshPin); }
+} meshEvents;
+
+static void onMesh(NimBLERemoteCharacteristic*, uint8_t* d, size_t n, bool) {
+  static Packet k;  // only the Bluetooth task runs this
+  if (!n || n > sizeof(k.d)) return;
+  k.len = (uint8_t)n;
+  memcpy(k.d, d, n);
+  xQueueSend(meshIn, &k, 0);
+}
+
+static bool meshInRange() {
+  bool yes = false;
+  const uint32_t t = millis();
+  portENTER_CRITICAL(&foundLock);
+  for (const MeshFound& f : meshFound) yes |= f.addr && f.addr == meshTarget && t - f.at < 4000;
+  portEXIT_CRITICAL(&foundLock);
+  return yes;
+}
+
+static void connectMesh() {
+  if (!meshClient) {
+    meshClient = NimBLEDevice::createClient();
+    meshClient->setClientCallbacks(&meshEvents, false);
+    meshClient->setConnectionParams(24, 40, 0, 400);
+    meshClient->setConnectTimeout(5000);
+  }
+  if (!meshClient->connect(NimBLEAddress(meshTarget.load(), meshType.load()))) { Serial.printf("Mesh connect failed (%d)\n", meshClient->getLastError()); return; }
+  if (!meshClient->secureConnection()) {
+    // Still connected or cut off by the node: it did not like the PIN. Out of range looks different.
+    const int e = meshClient->getLastError();
+    Serial.printf("Mesh pairing failed (%d)\n", e);
+    if (e != BLE_HS_ENOTCONN && e != BLE_HS_HCI_ERR(BLE_ERR_CONN_SPVN_TMO) && e != BLE_HS_ETIMEOUT) meshState = MESH_BAD_PIN;
+    meshClient->disconnect();
+    return;
+  }
+  NimBLERemoteService* svc = meshClient->getService(MESH_SVC);
+  NimBLERemoteCharacteristic* tx = svc ? svc->getCharacteristic(MESH_TX) : nullptr;
+  meshRx = svc ? svc->getCharacteristic(MESH_RX) : nullptr;
+  if (!tx || !meshRx || !tx->subscribe(true, onMesh)) {
+    if (meshClient->isConnected()) { meshState = MESH_ODD; meshClient->disconnect(); }
+    return;
+  }
+  xQueueReset(meshOut);
+  meshLinked = true;
+  ++meshEpoch;
+  Serial.printf("Mesh node connected, packet size %u\n", meshClient->getMTU());
+}
+
+// One step of looking after the mesh link. Runs in the bridge task, so that
+// there is never more than one scan or connection attempt at a time.
+static void scanForBridges();
+static void meshStep(bool mayScan) {
+  static uint64_t on = 0;
+  static uint32_t tried = 0;
+  if (meshClient && meshClient->isConnected() && (!meshOn || on != meshTarget)) { meshLinked = false; meshClient->disconnect(); delay(200); return; }
+  if (meshLinked) {
+    Packet k;
+    if (xQueueReceive(meshOut, &k, 0) == pdTRUE && meshRx && !meshRx->writeValue(k.d, k.len, true)) Serial.println("Mesh write failed");
+    return;
+  }
+  const bool want = meshOn && meshTarget && meshState == MESH_OK;
+  // With the bridge connected, a look around takes radio time from it, so not too often.
+  if (mayScan && (meshLooking || (want && millis() - tried > 20000))) { tried = millis(); scanForBridges(); }
+  if (want && meshInRange()) { on = meshTarget; connectMesh(); }
+}
+
 static void scanForBridges() {
   NimBLEScan* scan = NimBLEDevice::getScan();
+  scan->setActiveScan(meshLooking);  // names come only when asked for
   NimBLEScanResults r = scan->getResults(1500, false);
-  const NimBLEUUID svc(SVC_UUID);
+  const NimBLEUUID svc(SVC_UUID), meshSvc(MESH_SVC);
+  for (int i = 0; i < r.getCount(); ++i) {
+    const NimBLEAdvertisedDevice* d = r.getDevice(i);
+    if (!d->isAdvertisingService(meshSvc)) continue;
+    MeshFound f = {(uint64_t)d->getAddress(), d->getAddress().getType(), d->getRSSI(), millis(), ""};
+    const std::string name = d->getName();
+    snprintf(f.name, sizeof(f.name), "%s", mp::plain(name.data(), name.size()).c_str());
+    portENTER_CRITICAL(&foundLock);
+    int spot = 0;
+    for (int k = 0; k < 6; ++k) {
+      if (meshFound[k].addr == f.addr) { spot = k; break; }
+      if (meshFound[k].at < meshFound[spot].at) spot = k;
+    }
+    if (meshFound[spot].addr == f.addr && !f.name[0]) memcpy(f.name, meshFound[spot].name, sizeof(f.name));
+    meshFound[spot] = f;
+    portEXIT_CRITICAL(&foundLock);
+  }
   for (int i = 0; i < r.getCount(); ++i) {
     const NimBLEAdvertisedDevice* d = r.getDevice(i);
     if (!d->isAdvertisingService(svc)) continue;
@@ -160,6 +265,8 @@ static void bleTask(void*) {
   }
   NimBLEDevice::init("");
   NimBLEDevice::setMTU(517);
+  NimBLEDevice::setSecurityAuth(true, true, true);  // only the mesh node asks for pairing, with a PIN typed here
+  NimBLEDevice::setSecurityIOCap(BLE_HS_IO_KEYBOARD_ONLY);
   NimBLEScan* scan = NimBLEDevice::getScan();
   scan->setActiveScan(false);
   scan->setInterval(100);
@@ -177,6 +284,7 @@ static void bleTask(void*) {
         if (connectBridge()) sentAt = 0;
         else delay(500);
       }
+      meshStep(false);
       continue;
     }
     if (!client->isConnected()) { linked = false; continue; }
@@ -197,6 +305,7 @@ static void bleTask(void*) {
       portEXIT_CRITICAL(&foundLock);
       if (reply[0]) { timeAsked = false; send(reply); }
     }
+    meshStep(true);
     delay(50);
   }
 }
@@ -499,7 +608,7 @@ static mp::World me;
 static bool haveMe = false;
 static char feed[6][34] = {};
 static uint8_t feedType[6] = {};
-enum Page { MAP_PAGE, MENU_PAGE, PAIR_PAGE, DRIVES_PAGE, RECAP_PAGE };
+enum Page { MAP_PAGE, MENU_PAGE, PAIR_PAGE, DRIVES_PAGE, RECAP_PAGE, MESH_PAGE, MESH_PAIR_PAGE, PIN_PAGE };
 static Page page = MAP_PAGE;
 
 struct Tally { std::string role; rc::Counter heard, kept, drops; };
@@ -707,6 +816,81 @@ static void updateNeeds() {
 
 static std::atomic<bool> liveOn{false};
 static std::string liveText();
+// ------------------------------------------------------------------ mesh ----
+// Which nodes the user's MeshCore node knows and hears. Only loop() uses it.
+static mesh::Book book;
+static bool meshShow = true;
+static std::vector<ui::MeshMark> meshMarks;
+struct MeshLogged { uint8_t key[8]; uint32_t at; double lat, lon; };
+static std::vector<MeshLogged> meshLogged;
+
+static void logMesh(mesh::Node& k, uint32_t t) {
+  if (!k.fresh || !k.details || !sdOk || !gps.usable(t)) return;  // without the time there is nothing to save yet
+  k.fresh = false;
+  MeshLogged* o = nullptr;
+  for (MeshLogged& m : meshLogged) if (!memcmp(m.key, k.key, 8)) o = &m;
+  if (o && t - o->at < 600000 && o->lat == k.lat && o->lon == k.lon) return;
+  if (!o) { meshLogged.push_back({}); o = &meshLogged.back(); memcpy(o->key, k.key, 8); }
+  o->at = t; o->lat = k.lat; o->lon = k.lon;
+  const mc::Fix& f = gps.fix;
+  const time_t when = (time_t)(rc::seconds(f.year, f.month, f.day, f.hour, f.minute, f.second) - (t - k.heardAt) / 1000);
+  struct tm g;
+  gmtime_r(&when, &g);
+  char utc[24];
+  strftime(utc, sizeof(utc), "%Y-%m-%d %H:%M:%S", &g);
+  Card lock;
+  const bool isNew = !SD.exists(MESH_LOG);
+  File file = SD.open(MESH_LOG, FILE_APPEND);
+  if (!file) return;
+  if (isNew) file.print(mesh::HEADER);
+  file.print(mesh::row(k, utc, f.lat, f.lon).c_str());
+  file.close();
+}
+
+static void runMesh() {
+  static uint32_t epoch = 0, sweep = 0;
+  static bool timed = false, was = false;
+  static int problem = MESH_OK;
+  const uint32_t t = millis();
+  const bool now = gps.usable(t);
+  auto unixTime = [&]() { const mc::Fix& f = gps.fix; return (uint32_t)rc::seconds(f.year, f.month, f.day, f.hour, f.minute, f.second); };
+  if (epoch != meshEpoch) { epoch = meshEpoch; book.connected(now ? unixTime() : 0); timed = now; say("MeshCore node connected"); was = true; }
+  if (was && !meshLinked) { was = false; if (meshOn) say("MeshCore node lost"); }
+  if (problem != meshState) { problem = meshState; if (problem) say(problem == MESH_BAD_PIN ? "The node refused the PIN. Pair it again" : "That node does not answer like MeshCore"); }
+  if (meshLinked && !timed && now) { timed = true; book.setTime(unixTime()); }
+  Packet k;
+  bool changed = false;
+  while (xQueueReceive(meshIn, &k, 0) == pdTRUE) {
+    if (mesh::Node* n = book.frame(k.d, k.len, t)) {
+      say(std::string("Mesh: heard ") + (n->name.empty() ? n->id() : mp::plain(n->name.data(), n->name.size())));
+      logMesh(*n, t);
+    }
+    changed = true;
+  }
+  while (meshLinked && !book.ask.empty() && uxQueueSpacesAvailable(meshOut)) {
+    const std::vector<uint8_t>& c = book.ask.front();
+    k.len = (uint8_t)std::min(c.size(), sizeof(k.d));
+    memcpy(k.d, c.data(), k.len);
+    xQueueSend(meshOut, &k, 0);
+    book.ask.erase(book.ask.begin());
+  }
+  if (t - sweep > 5000) { sweep = t; for (mesh::Node& n : book.nodes) logMesh(n, t); }  // heard before the GPS was ready
+  if (!changed) return;
+  meshMarks.clear();
+  for (const mesh::Node& n : book.nodes) if (n.placed()) {
+    const mp::World w = mp::project(n.lat, n.lon);
+    meshMarks.push_back({w.x, w.y, n.type, n.heard > 0, mp::plain(n.name.data(), n.name.size())});
+  }
+  mapChanged = true;
+}
+
+static std::string meshText() {
+  if (!meshTarget) return "Not paired";
+  if (meshLinked) return "Connected" + (book.self.empty() ? std::string() : ": " + mp::plain(book.self.data(), book.self.size()));
+  if (!meshOn) return "Off. Your phone can have the node";
+  return meshState == MESH_BAD_PIN ? "PIN refused, pair again" : meshState == MESH_ODD ? "Not a MeshCore node" : "Looking. Is the phone holding it?";
+}
+
 static ui::State state() {
   const uint32_t t = millis();
   ui::State s;
@@ -714,6 +898,7 @@ static ui::State state() {
   s.fix = gps.usable(t);
   s.sats = gps.fix.sats;
   s.linked = linked;
+  s.open = page != MAP_PAGE;
   s.sd = sdOk;
   s.driving = driving;
   s.confirmStop = driving && t < confirmUntil;
@@ -751,6 +936,7 @@ static ui::State state() {
 }
 
 static void drawMap(const ui::State& s) {
+  static const std::vector<ui::MeshMark> noMarks;
   const mp::Pixels p = {(uint16_t*)mapCanvas.getBuffer(), ui::MAP_W, ui::H, ui::MAP_W};
   xSemaphoreTake(slotLock, portMAX_DELAY);
   updateNeeds();
@@ -767,7 +953,7 @@ static void drawMap(const ui::State& s) {
     if (old) old->used = ++useClock;  // an older look until the new one is drawn
     return old ? &old->b : nullptr;
   };
-  ui::map(mapCanvas, p, view, (colors & 1) ? mp::DAY : mp::NIGHT, find, route, points, pointCount, haveMe, me, course, s);
+  ui::map(mapCanvas, p, view, (colors & 1) ? mp::DAY : mp::NIGHT, find, route, points, pointCount, meshShow ? meshMarks : noMarks, haveMe, me, course, s);
   xSemaphoreGive(slotLock);
 }
 
@@ -1039,6 +1225,76 @@ static std::vector<DriveFile> listDrives() {  // newest first
   return v;
 }
 
+// Mesh nodes go in a signed envelope, as the other MeshCore tools send them.
+static std::string hmacHex(const std::string& key, const std::string& text) {
+  uint8_t h[32];
+  if (mbedtls_md_hmac(mbedtls_md_info_from_type(MBEDTLS_MD_SHA256), (const uint8_t*)key.data(), key.size(), (const uint8_t*)text.data(), text.size(), h)) return "";
+  char b[3];
+  std::string s;
+  for (uint8_t x : h) { snprintf(b, sizeof(b), "%02x", x); s += b; }
+  return s;
+}
+static uint32_t meshWaiting() {  // bytes of the log not sent yet
+  Card lock;
+  File f = sdOk && SD.exists(MESH_LOG) ? SD.open(MESH_LOG) : File();
+  const uint32_t size = f ? f.size() : 0, sent = prefs.getUInt("meshsent", 0);
+  if (f) f.close();
+  return size > sent ? size - sent : size < sent ? size : 0;
+}
+static void uploadMesh(const std::string& key) {
+  File f = SD.open(MESH_LOG);
+  if (!f) return;
+  const uint32_t size = f.size(), sent = prefs.getUInt("meshsent", 0);
+  if (sent <= size) f.seek(sent);
+  mesh::Upload up;
+  std::string line;
+  std::vector<std::string> parts;
+  while (f.available()) {
+    const char c = (char)f.read();
+    if (c != '\n') { if (line.size() < 400) line += c; continue; }
+    rc::split(line, parts);
+    up.add(parts);
+    line.clear();
+  }
+  f.close();
+  if (!up.size()) { prefs.putUInt("meshsent", size); tell("Mesh nodes: none of the new ones share a position"); return; }
+  int added = 0, known = 0, refused = 0;
+  for (size_t from = 0; from < up.size(); from += 200) {
+    tell("WDGWars, mesh nodes: sending " + std::to_string(up.size()), from > 0);
+    const std::string json = up.json(from, 200), data = base64::encode((const uint8_t*)json.data(), json.size()).c_str();
+    char nonce[17];
+    snprintf(nonce, sizeof(nonce), "%08lx%08lx", (unsigned long)esp_random(), (unsigned long)esp_random());
+    const std::string body = "{\"data\":\"" + data + "\",\"nonce\":\"" + nonce + "\",\"sig\":\"" + hmacHex(key, nonce + data) + "\"}";
+    NetworkClientSecure net;
+    net.setCACertBundle(caStart, caEnd - caStart);
+    HTTPClient http;
+    http.setTimeout(30000);
+    http.setUserAgent((std::string("BiscuitManagerTab5/") + VERSION).c_str());
+    int code = 0;
+    std::string answer;
+    if (http.begin(net, "https://wdgwars.pl/api/upload/")) {
+      http.addHeader("Content-Type", "application/json");
+      http.addHeader("Accept", "application/json");
+      http.addHeader("X-API-Key", key.c_str());
+      code = http.POST((uint8_t*)body.data(), body.size());
+      if (code > 0) answer = http.getString().c_str();
+      http.end();
+    }
+    Serial.printf("Mesh upload answered %d: %.300s\n", code, answer.c_str());
+    if (code < 200 || code > 299) {
+      tell(code == 401 || code == 403 ? "WDGWars refused the key for mesh nodes" : code == 429 ? "WDGWars says wait. Try again later"
+           : code <= 0 ? "WDGWars did not answer" : "Mesh nodes: WDGWars answered with error " + std::to_string(code), true);
+      return;  // kept, and sent again next time
+    }
+    auto number = [&](const char* name) { const size_t at = answer.find(name); return at == std::string::npos ? 0 : atoi(answer.c_str() + at + strlen(name)); };
+    added += number("\"meshcore_imported\":");
+    known += number("\"meshcore_already_seen\":");
+    refused += number("\"meshcore_rejected\":");
+  }
+  prefs.putUInt("meshsent", size);
+  tell("Mesh nodes: " + std::to_string(added) + " new, " + std::to_string(known) + " already known" + (refused ? ", " + std::to_string(refused) + " refused" : ""), true);
+}
+
 static void uploadAll() {
   static const char* SENT = "/biscuit/uploaded.txt";  // the same list the Cardputer keeps
   if (!sdOk) { tell("No SD card"); return; }
@@ -1056,6 +1312,8 @@ static void uploadAll() {
   const bool wdg = !conf.key.empty(), wigle = !conf.wigleName.empty() && !conf.wigleToken.empty();
   size_t todo = 0;
   for (const DriveFile& f : files) todo += (wdg && isNew("wdg", f)) + (wigle && isNew("wigle", f));
+  const bool nodes = wdg && meshWaiting() > 0;
+  if (!todo && nodes) { if (goJoin(conf)) uploadMesh(conf.key); return; }
   if (!todo) { tell(files.empty() ? "No drives on this card" : "Everything is uploaded already"); return; }
   if (!goJoin(conf)) return;
   int sent = 0;
@@ -1089,6 +1347,7 @@ static void uploadAll() {
   if (wdg) go = service("wdg", "WDGWars", "wdgwars.pl", "/api/v2/upload-csv", "X-API-Key: " + conf.key);
   if (go && wigle) go = service("wigle", "WiGLE", "api.wigle.net", "/api/v2/file/upload",
                                 std::string("Authorization: Basic ") + base64::encode(String((conf.wigleName + ":" + conf.wigleToken).c_str())).c_str());
+  if (go && nodes) uploadMesh(conf.key);
   tell(!go ? std::string("Cancelled") : std::to_string(sent) + (sent == 1 ? " upload done" : " uploads done") + (failed ? ", the rest did not go" : ""));
 }
 
@@ -1225,7 +1484,87 @@ static void tapRecap(int x, int y) {
   else if (inside(ui::DOWN, x, y) && recapView.top + ui::LIST_ROWS < recapView.shown.size()) recapView.top += ui::LIST_ROWS;
 }
 
+static std::vector<MeshFound> meshChoices;
+static std::string pin;
+static void openMeshPair() {
+  meshOn = false;  // let go of a connected node, so it can be found
+  meshLooking = true;
+  page = MESH_PAIR_PAGE;
+}
+static void setMesh(bool on) { meshOn = on; prefs.putBool("mesh", on); }
+static void leaveMeshPages() { meshLooking = false; if (page == MESH_PAIR_PAGE || page == PIN_PAGE) meshOn = prefs.getBool("mesh", false); }
+static void tapMesh(int x, int y) {
+  if (page == PIN_PAGE) {
+    for (int i = 0; i < 12; ++i) if (inside(ui::key(i), x, y)) {
+      if (i == 9) { if (pin.size()) pin.pop_back(); }
+      else if (i == 11) {
+        if (pin.size() != 6) return;
+        meshPin = (uint32_t)atoi(pin.c_str());
+        const NimBLEAddress a(meshTarget.load(), meshType.load());
+        if (radio > 0 && NimBLEDevice::isBonded(a)) NimBLEDevice::deleteBond(a);  // start over with this PIN
+        prefs.putULong64("meshnode", meshTarget);
+        prefs.putUChar("meshtype", meshType);
+        meshState = MESH_OK;
+        setMesh(true);
+        page = MESH_PAGE;
+      } else if (pin.size() < 6) pin += (char)('0' + (i == 10 ? 0 : i + 1));
+    }
+    return;
+  }
+  int hit = -1;
+  for (int i = 0; i < 8; ++i) if (inside(ui::row(i), x, y)) hit = i;
+  if (page == MESH_PAIR_PAGE) {
+    if (hit >= 0 && hit < (int)meshChoices.size()) {
+      meshTarget = meshChoices[hit].addr;
+      meshType = meshChoices[hit].type;
+      meshLooking = false;
+      pin.clear();
+      page = PIN_PAGE;
+    } else if (hit == (int)std::max<size_t>(meshChoices.size(), 1)) { leaveMeshPages(); page = MESH_PAGE; }
+    return;
+  }
+  if (hit == 0) { if (meshTarget) { if (!meshOn) meshState = MESH_OK; setMesh(!meshOn); } else openMeshPair(); }
+  else if (hit == 1) openMeshPair();
+  else if (hit == 2) { meshShow = !meshShow; prefs.putBool("meshshow", meshShow); }
+  else if (hit == 7) page = MAP_PAGE;
+}
+static void drawMesh() {
+  std::vector<std::pair<std::string, std::string>> rows;
+  if (page == PIN_PAGE) { ui::pinPad(mapCanvas, pin); return; }
+  if (page == MESH_PAIR_PAGE) {
+    meshChoices.clear();
+    portENTER_CRITICAL(&foundLock);
+    MeshFound f[6];
+    memcpy(f, meshFound, sizeof(f));
+    portEXIT_CRITICAL(&foundLock);
+    for (const MeshFound& x : f) if (x.addr && millis() - x.at < 8000) meshChoices.push_back(x);
+    std::sort(meshChoices.begin(), meshChoices.end(), [](const MeshFound& a, const MeshFound& b) { return a.addr < b.addr; });
+    if (meshChoices.size() > 5) meshChoices.resize(5);
+    for (const MeshFound& x : meshChoices) rows.push_back({x.name[0] ? x.name : NimBLEAddress(x.addr, x.type).toString(), std::to_string(x.rssi) + " dBm"});
+    if (meshChoices.empty()) rows.push_back({"Looking for MeshCore nodes...", ""});
+    rows.push_back({"Cancel", ""});
+    ui::page(mapCanvas, "Pick your MeshCore node", rows, "Not in the list? Your phone has it. Turn the phone's Bluetooth off for a moment.");
+    return;
+  }
+  rows = {{"Connection", meshText()}, {"Pair a node", meshTarget ? NimBLEAddress(meshTarget.load(), meshType.load()).toString() : "None"}, {"Show on the map", meshShow ? "On" : "Off"},
+          {"Nodes", std::to_string(book.nodes.size()) + " known, " + std::to_string(meshMarks.size()) + " with a place, " + std::to_string(book.heardCount()) + " heard"}};
+  std::vector<const mesh::Node*> last;
+  for (const mesh::Node& n : book.nodes) if (n.heard) last.push_back(&n);
+  std::sort(last.begin(), last.end(), [](const mesh::Node* a, const mesh::Node* b) { return a->heardAt > b->heardAt; });
+  for (size_t i = 0; i < 3; ++i) {
+    if (i >= last.size()) { rows.push_back({i || !last.empty() ? "" : "Nothing heard yet", ""}); continue; }
+    const mesh::Node& n = *last[i];
+    const uint32_t min = (millis() - n.heardAt) / 60000;
+    std::string name = n.name.empty() ? n.id() : mp::plain(n.name.data(), n.name.size());
+    if (name.size() > 24) name.resize(24);
+    rows.push_back({name, (n.rssi ? std::to_string(n.rssi) + " dBm, " : std::string()) + (min ? std::to_string(min) + " min ago" : "just now")});
+  }
+  rows.push_back({"Close", ""});
+  ui::page(mapCanvas, "MeshCore", rows, "Heard nodes that share a place go to WDGWars with Upload drives.");
+}
+
 static void tapPage(int x, int y) {
+  if (page == MESH_PAGE || page == MESH_PAIR_PAGE || page == PIN_PAGE) { tapMesh(x, y); return; }
   if (page == DRIVES_PAGE) { tapDrives(x, y); return; }
   if (page == RECAP_PAGE) { tapRecap(x, y); return; }
 
@@ -1277,10 +1616,11 @@ static void tapPage(int x, int y) {
     }
     say("SquachWatch was not found");
     page = MAP_PAGE;
-  } else if (hit == 11) page = MAP_PAGE;
+  } else if (hit == 11) page = MESH_PAGE;
 }
 
 static void drawPage() {
+  if (page == MESH_PAGE || page == MESH_PAIR_PAGE || page == PIN_PAGE) { drawMesh(); return; }
   std::vector<std::pair<std::string, std::string>> rows;
   if (page == MENU_PAGE) {
     const uint64_t a = target;
@@ -1291,11 +1631,11 @@ static void drawPage() {
             {"Team territory", turf.empty() ? "None yet" : turfOn ? "On" : "Off"},
             {"Live territory", liveOn ? "On: " + liveText() : "Off. Uses the hotspot in config.txt"},
             {"Get new territory", driving ? "Stop the drive first" : turf.empty() ? "Needs Wi-Fi" : std::string("Have ") + std::string(turf.through).substr(0, 16)},
-            {"Upload drives", driving ? "Stop the drive first" : "To WDGWars and WiGLE"},
+            {"Upload drives", driving ? "Stop the drive first" : "Also mesh nodes. To WDGWars and WiGLE"},
             {"Saved drives", "Recaps and maps"},
             {"Last recap", recapState == NOTHING ? "None yet" : recapView.title},
             {"Back to SquachWatch", driving ? "Stop the drive first" : otherApp() ? "" : "Not found"},
-            {"Close", ""}};
+            {"MeshCore", meshText()}};
     ui::menu(mapCanvas, rows, (std::string("Biscuit Manager for Tab5 ") + VERSION + ". Unofficial.").c_str());
     return;
   }
@@ -1342,6 +1682,8 @@ static void tap(int x, int y) {
     else confirmUntil = t + 3000;
   } else if (ui::MENU.has(x, y)) {
     if (page == PAIR_PAGE) keepBridge();
+    if (page == PIN_PAGE) { meshTarget = prefs.getULong64("meshnode", 0); meshType = prefs.getUChar("meshtype", 0); }
+    leaveMeshPages();
     page = page == MAP_PAGE ? MENU_PAGE : MAP_PAGE;
   }
   else if (x >= ui::MAP_W) return;
@@ -1425,6 +1767,8 @@ void setup() {
   cardLock = xSemaphoreCreateRecursiveMutex();
   slotLock = xSemaphoreCreateMutex();
   lines = xQueueCreate(200, sizeof(Line));
+  meshIn = xQueueCreate(64, sizeof(Packet));
+  meshOut = xQueueCreate(8, sizeof(Packet));
   points = (ui::Point*)ps_malloc(POINTS_MAX * sizeof(ui::Point));
   seen.begin(262144);
   for (Slot& s : slots) if ((s.px = (uint16_t*)ps_malloc(mp::BLOCK * mp::BLOCK * 2))) ++slotCount; else break;
@@ -1434,6 +1778,10 @@ void setup() {
   theme = prefs.getInt("theme", 0) & 1;
   target = prefs.getULong64("bridge", 0);
   targetType = prefs.getUChar("type", 0);
+  meshTarget = prefs.getULong64("meshnode", 0);
+  meshType = prefs.getUChar("meshtype", 0);
+  meshOn = prefs.getBool("mesh", false);
+  meshShow = prefs.getBool("meshshow", true);
   view.zoom = std::max(mp::MIN_ZOOM, std::min(mp::MAX_ZOOM, (int)prefs.getInt("zoom", 15)));
   view.at = mp::project(prefs.getDouble("lat", 28.538), prefs.getDouble("lon", -81.379));  // the last place, or Orlando
   if (!target) page = PAIR_PAGE;
@@ -1471,6 +1819,7 @@ void loop() {
   readTouch();
   readGps();
   readBridge();
+  runMesh();
   track();
   const uint32_t t = millis();
 

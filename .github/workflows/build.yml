@@ -157,6 +157,7 @@ jobs:
           /tmp/m /tmp/orl.pmtiles
           g++ -std=c++17 -Wall -fsanitize=address,undefined test/test_turf.cpp -o /tmp/f && /tmp/f
           g++ -std=c++17 -Wall -fsanitize=address,undefined test/test_recap.cpp -o /tmp/c && /tmp/c
+          g++ -std=c++17 -Wall -fsanitize=address,undefined test/test_mesh.cpp -o /tmp/m && /tmp/m
       - uses: actions/setup-python@v5
         with:
           python-version: "3.13"

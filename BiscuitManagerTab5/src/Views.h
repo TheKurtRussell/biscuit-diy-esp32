@@ -18,7 +18,11 @@ struct Point { uint32_t x, y; uint8_t type; int8_t dx, dy; };  // type: 0 = 2.4 
 struct Block { int zoom = -1; uint32_t x = 0, y = 0; const uint16_t* px = nullptr; const std::vector<mp::Label>* labels = nullptr; };
 struct View { mp::World at; int zoom = 15; };
 
+struct MeshMark { uint32_t x, y; uint8_t type; bool heard; std::string name; };  // a MeshCore node
+static const uint32_t CMESH = 0x9BE564;
+
 struct State {
+  bool open = false;  // a page covers the map
   bool gpsTalking = false, fix = false, linked = false, sd = false, driving = false, confirmStop = false, follow = true, mapFile = false;
   int sats = 0, battery = -1, mph = 0;
   bool charging = false;
@@ -64,7 +68,7 @@ inline const char* count(char* t, uint32_t n) {
 // returns a finished block, or null while it is still being drawn.
 template <class S, class Find>
 void map(S& c, const mp::Pixels& p, const View& v, const mp::Theme& t, Find find, const std::vector<mp::World>& route,
-         const Point* pts, size_t n, bool here, mp::World me, float course, const State& s) {
+         const Point* pts, size_t n, const std::vector<MeshMark>& mesh, bool here, mp::World me, float course, const State& s) {
   const int64_t x0 = left(v), y0 = top(v);
   const int sh = mp::shift(v.zoom);
   struct Text { int x, y; const mp::Label* l; };
@@ -133,6 +137,20 @@ void map(S& c, const mp::Pixels& p, const View& v, const mp::Theme& t, Find find
   for (size_t i = 0; i < n; ++i) {
     const int x = sx(pts[i].x) + pts[i].dx / fan, y = sy(pts[i].y) + pts[i].dy / fan;
     if (x > -5 && y > -5 && x < MAP_W + 5 && y < H + 5) mp::dot(p, x, y, r, color[pts[i].type % 3]);
+  }
+  // MeshCore nodes, where they say they are: a diamond, filled once heard.
+  for (const MeshMark& m : mesh) {
+    const int x = sx(m.x), y = sy(m.y), q = m.type == 2 ? 12 : 9;
+    if (x < -20 || y < -20 || x > MAP_W + 20 || y > H + 20) continue;
+    auto diamond = [&](int k, uint32_t color) { c.fillTriangle(x - k, y, x + k, y, x, y - k, color); c.fillTriangle(x - k, y, x + k, y, x, y + k, color); };
+    diamond(q + 3, 0x0C1014u);
+    diamond(q, CMESH);
+    if (!m.heard) diamond(q - 4, 0x0C1014u);
+    if (v.zoom < 12 || m.name.empty()) continue;
+    c.setFont(&lgfx::v1::fonts::FreeSansBold9pt7b);
+    const int w = c.textWidth(m.name.c_str()) + 14;
+    c.fillRoundRect(x - w / 2, y + q + 5, w, 24, 6, (uint32_t)0x0C1014);
+    text(c, m.name.c_str(), x, y + q + 17, &lgfx::v1::fonts::FreeSansBold9pt7b, CMESH, lgfx::v1::textdatum_t::middle_center);
   }
   if (here) {
     const int x = sx(me.x), y = sy(me.y);
@@ -214,7 +232,7 @@ template <class S> void side(S& c, const State& s) {
     fitted(c, s.feed[i], 42, 392 + i * 28, 258, &lgfx::v1::fonts::FreeSans9pt7b, 0xD5DCE3u);
   }
   button(c, START, s.driving ? (s.confirmStop ? "TAP TO STOP" : "STOP") : "START", s.driving ? (s.confirmStop ? BAD : 0x8A3A3Au) : 0x2C8F50u, MAP_W);
-  button(c, MENU, "Menu", CARD, MAP_W, &lgfx::v1::fonts::FreeSansBold12pt7b);
+  button(c, MENU, s.open ? "Back to the map" : "Menu", CARD, MAP_W, &lgfx::v1::fonts::FreeSansBold12pt7b);
 }
 
 // A page of big rows over the map: the menu, or the bridges to pick from.
@@ -229,6 +247,22 @@ template <class S> void page(S& c, const char* title, const std::vector<std::pai
     text(c, rows[i].second.c_str(), r.x + r.w - 28, r.y + r.h / 2, &lgfx::v1::fonts::FreeSans18pt7b, DIM, lgfx::v1::textdatum_t::middle_right);
   }
   text(c, foot, 60, 700, &lgfx::v1::fonts::FreeSans12pt7b, DIM);
+}
+
+// Six digits for pairing with a mesh node. Keys: 1 to 9, delete, 0, done.
+inline Rect key(int i) { return {250 + i % 3 * 156, 210 + i / 3 * 112, 148, 100}; }
+template <class S> void pinPad(S& c, const std::string& pin) {
+  c.fillScreen(BACK);
+  text(c, "PIN on the node's screen", 60, 52, &lgfx::v1::fonts::FreeSansBold24pt7b, 0xFFFFFFu);
+  text(c, "No screen? It is 123456 unless you changed it.", 60, 104, &lgfx::v1::fonts::FreeSans12pt7b, DIM);
+  for (int i = 0; i < 6; ++i) {
+    const int x = 250 + i * 78;
+    c.fillRoundRect(x, 134, 70, 62, 10, CARD);
+    const char d[2] = {i < (int)pin.size() ? pin[i] : '-', 0};
+    text(c, d, x + 35, 165, &lgfx::v1::fonts::FreeSansBold18pt7b, i < (int)pin.size() ? 0xFFFFFFu : DIM, lgfx::v1::textdatum_t::middle_center);
+  }
+  static const char* k[] = {"1", "2", "3", "4", "5", "6", "7", "8", "9", "DEL", "0", "PAIR"};
+  for (int i = 0; i < 12; ++i) button(c, key(i), k[i], i == 11 && pin.size() == 6 ? GOOD : CARD);
 }
 
 // The page shown while online: what is happening, line by line.
