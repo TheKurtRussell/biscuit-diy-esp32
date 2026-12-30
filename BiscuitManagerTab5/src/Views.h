@@ -277,9 +277,8 @@ inline bool passes(const rc::Entry& e, int f) {
 inline int megahertz(int ch) { return ch == 14 ? 2484 : ch < 14 ? 2407 + 5 * ch : 5000 + 5 * ch; }
 
 template <class S> void recap(S& c, const rc::Recap& d, const RecapView& v) {
-  using namespace lgfx::v1;
-  const auto &b9 = fonts::FreeSansBold9pt7b, &b12 = fonts::FreeSansBold12pt7b, &b18 = fonts::FreeSansBold18pt7b;
-  const auto &t9 = fonts::FreeSans9pt7b, &t12 = fonts::FreeSans12pt7b;
+  const auto &b9 = lgfx::v1::fonts::FreeSansBold9pt7b, &b12 = lgfx::v1::fonts::FreeSansBold12pt7b, &b18 = lgfx::v1::fonts::FreeSansBold18pt7b;
+  const auto &t9 = lgfx::v1::fonts::FreeSans9pt7b, &t12 = lgfx::v1::fonts::FreeSans12pt7b;
   char t[96], n[16], m[16];
   c.fillScreen(BACK);
   fitted(c, v.title.c_str(), 24, 38, 910, &b18, 0xFFFFFFu);
@@ -310,7 +309,7 @@ template <class S> void recap(S& c, const rc::Recap& d, const RecapView& v) {
     snprintf(t, sizeof(t), "%s open (%.1f%%)", count(n, d.sec[rc::OPEN]), 100.0 * d.sec[rc::OPEN] / all);
     text(c, t, 38, 270, &t9, BAD);
     snprintf(t, sizeof(t), "%s closed (%.1f%%)", count(n, d.closed()), 100.0 * d.closed() / all);
-    text(c, t, 456, 270, &t9, GOOD, textdatum_t::middle_right);
+    text(c, t, 456, 270, &t9, GOOD, lgfx::v1::textdatum_t::middle_right);
     uint32_t most = 1;
     for (uint32_t k : d.sec) most = std::max(most, k);
     for (int i = 0; i < rc::SECURITIES; ++i) {
@@ -318,7 +317,7 @@ template <class S> void recap(S& c, const rc::Recap& d, const RecapView& v) {
       text(c, rc::securityName(i), 38, y, &t9, 0xD5DCE3u);
       const int w = (int)(170ull * d.sec[i] / most);
       if (d.sec[i]) c.fillRect(196, y - 8, std::max(w, 2), 16, i == rc::OPEN ? BAD : i == rc::WEP || i == rc::WPA ? WARN : i == rc::UNKNOWN ? 0x59636E : GOOD);
-      text(c, count(n, d.sec[i]), 456, y, &b9, 0xFFFFFFu, textdatum_t::middle_right);
+      text(c, count(n, d.sec[i]), 456, y, &b9, 0xFFFFFFu, lgfx::v1::textdatum_t::middle_right);
     }
     snprintf(t, sizeof(t), "%s with a hidden name", count(n, d.hidden));
     text(c, t, 38, 588, &t9, DIM);
@@ -333,14 +332,14 @@ template <class S> void recap(S& c, const rc::Recap& d, const RecapView& v) {
       text(c, t, 504, 304, &t9, 0xD5DCE3u);
     } else {
       const char* h[] = {"heard", "new", "drops"};
-      for (int i = 0; i < 3; ++i) text(c, h[i], 772 + i * 80, 204, &t9, DIM, textdatum_t::middle_right);
+      for (int i = 0; i < 3; ++i) text(c, h[i], 772 + i * 80, 204, &t9, DIM, lgfx::v1::textdatum_t::middle_right);
       for (size_t i = 0; i < d.boards.size() && i < 5; ++i) {
         const rc::Board& b = d.boards[i];
         const int y = 236 + (int)i * 28;
         fitted(c, b.role.c_str(), 504, y, 200, &t9, 0xD5DCE3u);
-        text(c, count(n, b.heard), 772, y, &b9, 0xFFFFFFu, textdatum_t::middle_right);
-        text(c, count(n, b.kept), 852, y, &b9, 0xFFFFFFu, textdatum_t::middle_right);
-        text(c, count(n, b.drops), 932, y, &b9, b.drops ? WARN : DIM, textdatum_t::middle_right);
+        text(c, count(n, b.heard), 772, y, &b9, 0xFFFFFFu, lgfx::v1::textdatum_t::middle_right);
+        text(c, count(n, b.kept), 852, y, &b9, 0xFFFFFFu, lgfx::v1::textdatum_t::middle_right);
+        text(c, count(n, b.drops), 932, y, &b9, b.drops ? WARN : DIM, lgfx::v1::textdatum_t::middle_right);
       }
       if (d.linkDrops >= 0) { snprintf(t, sizeof(t), "Tab5 lost the bridge %d time%s", d.linkDrops, d.linkDrops == 1 ? "" : "s"); text(c, t, 504, 370, &t9, d.linkDrops ? WARN : DIM); }
     }
@@ -350,7 +349,7 @@ template <class S> void recap(S& c, const rc::Recap& d, const RecapView& v) {
     text(c, "Most common names", 504, 488, &t9, DIM);
     for (size_t i = 0; i < d.names.size(); ++i) {
       fitted(c, d.names[i].second.c_str(), 504, 514 + (int)i * 24, 340, &t9, 0xD5DCE3u);
-      text(c, count(n, d.names[i].first), 924, 514 + (int)i * 24, &b9, 0xFFFFFFu, textdatum_t::middle_right);
+      text(c, count(n, d.names[i].first), 924, 514 + (int)i * 24, &b9, 0xFFFFFFu, lgfx::v1::textdatum_t::middle_right);
     }
   } else if (v.tab == 1) {
     auto chart = [&](int y, const char* name, const std::vector<int>& ch, uint32_t color, uint32_t sum) {
@@ -365,11 +364,11 @@ template <class S> void recap(S& c, const rc::Recap& d, const RecapView& v) {
       for (size_t i = 0; i < ch.size(); ++i) {
         const int x = 38 + (int)i * step + step / 2, h = (int)(148ull * d.channel[ch[i]] / most);
         if (d.channel[ch[i]]) c.fillRect(x - w / 2, y + 216 - std::max(h, 2), w, std::max(h, 2), color);
-        text(c, count(n, d.channel[ch[i]]), x, y + 206 - h, step < 40 ? (const IFont*)&fonts::Font0 : &t9, 0xD5DCE3u, textdatum_t::middle_center);
+        text(c, count(n, d.channel[ch[i]]), x, y + 206 - h, step < 40 ? (const lgfx::v1::IFont*)&lgfx::v1::fonts::Font0 : &t9, 0xD5DCE3u, lgfx::v1::textdatum_t::middle_center);
         snprintf(t, sizeof(t), "%d", ch[i]);
-        text(c, t, x, y + 232, step < 40 ? (const IFont*)&fonts::Font2 : &b9, 0xFFFFFFu, textdatum_t::middle_center);
+        text(c, t, x, y + 232, step < 40 ? (const lgfx::v1::IFont*)&lgfx::v1::fonts::Font2 : &b9, 0xFFFFFFu, lgfx::v1::textdatum_t::middle_center);
         snprintf(t, sizeof(t), "%d", megahertz(ch[i]));
-        text(c, t, x, y + 254, step < 40 ? (const IFont*)&fonts::Font0 : (const IFont*)&fonts::Font2, DIM, textdatum_t::middle_center);
+        text(c, t, x, y + 254, step < 40 ? (const lgfx::v1::IFont*)&lgfx::v1::fonts::Font0 : (const lgfx::v1::IFont*)&lgfx::v1::fonts::Font2, DIM, lgfx::v1::textdatum_t::middle_center);
       }
     };
     std::vector<int> low, high;
@@ -400,7 +399,7 @@ template <class S> void recap(S& c, const rc::Recap& d, const RecapView& v) {
         text(c, t, 650, y, &t9, 0xD5DCE3u);
       }
       snprintf(t, sizeof(t), "%d dBm", e.rssi);
-      text(c, t, 924, y, &t9, DIM, textdatum_t::middle_right);
+      text(c, t, 924, y, &t9, DIM, lgfx::v1::textdatum_t::middle_right);
     }
   }
 }
