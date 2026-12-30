@@ -8,11 +8,14 @@
 // Unofficial. Not made or endorsed by Biscuit Shop, M5Stack or SquachWatch.
 // MIT License, no warranty. Scan only where you are allowed to.
 #include <Arduino.h>
+#include <HTTPClient.h>
 #include <M5GFX.h>
+#include <NetworkClientSecure.h>
 #include <NimBLEDevice.h>
 #include <Preferences.h>
 #include <SD.h>
 #include <SPI.h>
+#include <WiFi.h>
 #include <algorithm>
 #include <atomic>
 #include <esp32-hal-hosted.h>
@@ -22,14 +25,17 @@
 #include <miniz.h>
 #include <vector>
 #include "ManagerCore.h"
+#include "Turf.h"
 #include "Views.h"
 
-static const char* VERSION = "0.1.0";
+static const char* VERSION = "0.2.0";
 static const char* SVC_UUID = "4fafc201-1fb5-459e-8fcc-c5c9c331914b";
 static const char* CMD_UUID = "beb5483e-36e1-4688-b7f5-ea07361b26a8";
 static const char* RSP_UUID = "beb5483e-36e1-4688-b7f5-ea07361b26a9";
 static const char* DIR = "/biscuit";
 static const char* MAP = "/biscuit/map.pmtiles";
+static const char* TURF = "/biscuit/territory.bin";
+static const char* CONFIG = "/biscuit/config.txt";  // the same file the Cardputer uses
 static const uint32_t FILE_MAX = 5000000;  // start a new file here, uploads stay manageable
 static const size_t POINTS_MAX = 120000;
 
@@ -235,9 +241,12 @@ struct Slot { ui::Block b; std::vector<mp::Label> labels; uint16_t* px = nullptr
 struct Need { int zoom; uint32_t x, y; };
 static Slot slots[20];
 static int slotCount = 0;
-static SemaphoreHandle_t slotLock;       // guards slots, needs and theme
+static SemaphoreHandle_t slotLock;       // guards slots, needs, theme, turf and turfOn
 static std::vector<Need> needs;
 static int theme = 0;                    // 0 night, 1 day
+static bool turfOn = true;
+static mp::Turf turf;                    // changed only by the map task
+static int look() { return theme | (turfOn && !turf.empty() ? 2 : 0); }  // blocks are kept per look
 static uint32_t useClock = 0;
 static std::atomic<bool> mapChanged{true};
 
@@ -264,6 +273,20 @@ static void mapTask(void*) {
     if (mapTry.exchange(false)) {
       { Card lock; if (mapFile) mapFile.close(); mapFile = SD.open(MAP); }
       mapOk = file.open();
+      std::vector<uint8_t> raw;
+      {
+        Card lock;
+        File f = SD.open(TURF);
+        if (f && f.size() < 12000000) { raw.resize(f.size()); if (f.read(raw.data(), raw.size()) != raw.size()) raw.clear(); }
+        if (f) f.close();
+      }
+      mp::Turf fresh;
+      if (raw.size() && !fresh.load(raw.data(), raw.size())) Serial.println("The territory file is damaged");
+      xSemaphoreTake(slotLock, portMAX_DELAY);
+      std::swap(turf, fresh);
+      for (int i = 0; i < slotCount; ++i) slots[i].ready = false;
+      xSemaphoreGive(slotLock);
+      Serial.printf("Territory: %u squares, %u teams, %s\n", (unsigned)turf.cells.size(), (unsigned)turf.teams.size(), turf.through);
       failures = 0;
       if (mapOk) Serial.printf("Map covers %.2f %.2f to %.2f %.2f, detail %d\n", file.west, file.south, file.east, file.north, file.maxZoom);
       else Serial.println("No usable map file on the card");
@@ -273,7 +296,7 @@ static void mapTask(void*) {
     int into = -1, colors = 0;
     if (mapOk) {
       xSemaphoreTake(slotLock, portMAX_DELAY);
-      colors = theme;
+      colors = look();
       auto have = [&](const Need& n) {
         for (int i = 0; i < slotCount; ++i)
           if (slots[i].ready && slots[i].theme == colors && slots[i].b.zoom == n.zoom && slots[i].b.x == n.x && slots[i].b.y == n.y) return true;
@@ -292,7 +315,8 @@ static void mapTask(void*) {
     }
     if (todo.zoom < 0) { delay(30); continue; }
     const uint32_t from = millis();
-    const bool ok = painter.block(file, todo.zoom, todo.x, todo.y, colors ? mp::DAY : mp::NIGHT, slots[into].px, labels);
+    const bool ok = painter.block(file, todo.zoom, todo.x, todo.y, (colors & 1) ? mp::DAY : mp::NIGHT, slots[into].px, labels);
+    if (ok && (colors & 2)) turf.paint(todo.zoom, todo.x, todo.y, slots[into].px, labels);
     if (!ok) {
       if (++failures > 5) { mapOk = false; mapChanged = true; Serial.println("Map file cannot be read"); }
       delay(200);
@@ -473,6 +497,8 @@ static const uint8_t LEVELS[] = {255, 150, 70, 20};
 static const char* LEVEL_NAMES[] = {"Full", "High", "Medium", "Low"};
 static int level = 1;
 static std::vector<Found> choices;
+static mp::World picked;             // a tapped spot on the map
+static uint32_t pickedUntil = 0;
 
 // Copies a sprite onto the panel, which is wired upright: a quarter turn, in
 // small squares so that both sides stay in the processor's cache.
@@ -530,6 +556,19 @@ static ui::State state() {
   s.seconds = (driveEnd - driveStart) / 1000;
   memcpy(s.feed, feed, sizeof(feed));
   memcpy(s.feedType, feedType, sizeof(feedType));
+  const bool asked = t < pickedUntil;
+  if (page == MAP_PAGE && (asked || s.fix)) {
+    const double lat = asked ? mp::latitude(picked.y) : gps.fix.lat, lon = asked ? mp::longitude(picked.x) : gps.fix.lon;
+    xSemaphoreTake(slotLock, portMAX_DELAY);
+    if (turfOn && !turf.empty()) {
+      const mp::Turf::Cell* c = turf.find(lat, lon);
+      char n[16];
+      if (c) snprintf(s.turf, sizeof(s.turf), "%s: %s found", turf.teams[c->team].name, ui::count(n, c->count));
+      else snprintf(s.turf, sizeof(s.turf), "Nobody holds this square");
+      s.turfColor = c ? turf.teams[c->team].color : 0x59636E;
+    }
+    xSemaphoreGive(slotLock);
+  }
   if (t < noteUntil) snprintf(s.note, sizeof(s.note), "%s", note);
   else if (radio < 0) snprintf(s.note, sizeof(s.note), "Radio chip did not start. Turn the Tab5 off and on");
   else if (driving && !s.sd) snprintf(s.note, sizeof(s.note), "SD card problem: not saving");
@@ -543,7 +582,7 @@ static void drawMap(const ui::State& s) {
   const mp::Pixels p = {(uint16_t*)mapCanvas.getBuffer(), ui::MAP_W, ui::H, ui::MAP_W};
   xSemaphoreTake(slotLock, portMAX_DELAY);
   updateNeeds();
-  const int colors = theme;
+  const int colors = look();
   auto find = [&](int z, uint32_t x, uint32_t y) -> const ui::Block* {
     for (int i = 0; i < slotCount; ++i) {
       Slot& k = slots[i];
@@ -551,7 +590,7 @@ static void drawMap(const ui::State& s) {
     }
     return nullptr;
   };
-  ui::map(mapCanvas, p, view, colors ? mp::DAY : mp::NIGHT, find, route, points, pointCount, haveMe, me, course, s);
+  ui::map(mapCanvas, p, view, (colors & 1) ? mp::DAY : mp::NIGHT, find, route, points, pointCount, haveMe, me, course, s);
   xSemaphoreGive(slotLock);
 }
 
@@ -569,6 +608,8 @@ static void drawPage() {
             {"Start by itself", autoStart ? "On" : "Off"},
             {"Brightness", LEVEL_NAMES[level]},
             {"Map colors", theme ? "Day" : "Night"},
+            {"Team territory", turf.empty() ? "None yet" : turfOn ? "On" : "Off"},
+            {"Get new territory", driving ? "Stop the drive first" : turf.empty() ? "Needs Wi-Fi" : std::string("Have ") + std::string(turf.through).substr(0, 16)},
             {"Back to SquachWatch", driving ? "Stop the drive first" : otherApp() ? "" : "Not found"},
             {"Close", ""}};
     ui::page(mapCanvas, "Menu", rows, (std::string("Biscuit Manager for Tab5 ") + VERSION + ". Unofficial.").c_str());
@@ -599,9 +640,153 @@ static void keepBridge() {  // leaving the list without picking: the old one sta
   target = prefs.getULong64("bridge", 0);
 }
 
+// ---------------------------------------------------------------- online ----
+// Fetching territory runs by itself after a restart, with Bluetooth and the map
+// off, so that Wi-Fi never shares the radio chip with a drive.
+extern const uint8_t caStart[] asm("_binary_x509_crt_bundle_start");
+extern const uint8_t caEnd[] asm("_binary_x509_crt_bundle_end");
+static std::vector<std::string> report;
+
+static void goOnline() {
+  prefs.putBool("online", true);
+  { Card lock; if (mapFile) mapFile.close(); SD.end(); }
+  ESP.restart();
+}
+static void tell(const std::string& s, bool same = false) {  // same: replaces the last line
+  if (same && report.size()) report.back() = s;
+  else { report.push_back(s); Serial.println(s.c_str()); }
+  if (report.size() > 9) report.erase(report.begin());
+  ui::online(mapCanvas, report, false);
+  show(mapCanvas, 0);
+}
+static bool buttonTapped() {
+  static bool down = true;  // the tap that started this does not count
+  lgfx::touch_point_t p;
+  const bool now = lcd.getTouch(&p, 1) > 0, hit = now && !down && ui::row(7).has(p.x, p.y);
+  down = now;
+  return hit;
+}
+
+class Sink : public Stream {  // collects an answer in memory
+ public:
+  std::vector<char> data;
+  uint32_t shown = 0;
+  bool stop = false;
+  size_t write(uint8_t b) override { return write(&b, 1); }
+  size_t write(const uint8_t* d, size_t n) override {
+    if (stop || data.size() + n > 12000000) return 0;
+    data.insert(data.end(), (const char*)d, (const char*)d + n);
+    if (millis() - shown > 500) { shown = millis(); tell("Downloading: " + std::to_string(data.size() / 1024) + " KB", true); stop = buttonTapped(); }
+    return n;
+  }
+  int available() override { return 0; }
+  int read() override { return -1; }
+  int peek() override { return -1; }
+};
+
+static int get(const std::string& path, const std::string& key, Sink& to) {
+  NetworkClientSecure net;
+  net.setCACertBundle(caStart, caEnd - caStart);  // checks it is really that site before sending the key
+  HTTPClient http;
+  http.setConnectTimeout(15000);
+  http.setTimeout(30000);
+  http.setReuse(false);
+  http.setUserAgent(String("BiscuitManagerTab5/") + VERSION);
+  if (!http.begin(net, (std::string("https://wdgwars.pl") + path).c_str())) return 0;
+  http.addHeader("X-API-Key", key.c_str());
+  http.addHeader("Accept", "application/json");
+  int code = http.GET();
+  if (code == 200 && http.writeToStream(&to) < 0) code = -99;
+  http.end();
+  return code;
+}
+
+static void fetchTurf() {
+  if (!sdOk) { tell("No SD card"); return; }
+  std::string ssid, pass, key;
+  File f = SD.open(CONFIG);
+  while (f && f.available()) {
+    String l = f.readStringUntil('\n');
+    l.trim();
+    std::string k, v;
+    if (!mc::setting(std::string(l.c_str()), k, v)) continue;
+    if (k == "ssid") ssid = v; else if (k == "pass") pass = v; else if (k == "wdg_key") key = v;
+  }
+  if (f) f.close();
+  if (ssid.empty() || key.empty()) {
+    if (!SD.exists(CONFIG) && (f = SD.open(CONFIG, FILE_WRITE))) {
+      f.print("# Anyone holding this card can read these, so keep it safe.\n"
+              "# A 2.4 GHz Wi-Fi network.\nssid=\npass=\n"
+              "# From your profile page on wdgwars.pl\nwdg_key=\n"
+              "# From wigle.net/account: API Name and API Token (the Cardputer uses these)\nwigle_name=\nwigle_token=\n");
+      f.close();
+    }
+    tell("Fill in config.txt in the card's biscuit folder:");
+    tell("Wi-Fi name, password and your WDGWars key.");
+    tell("The one from your Cardputer's card works as it is.");
+    return;
+  }
+  // The area the map covers, at most 8 by 8 degrees.
+  double box[4] = {-87.7, 24.35, -79.9, 31.1};
+  mapFile = SD.open(MAP);
+  mp::File m;
+  m.read = readMap;
+  m.inflate = unpack;
+  if (mapFile && m.open() && m.east - m.west <= 8 && m.north - m.south <= 8) { box[0] = m.west; box[1] = m.south; box[2] = m.east; box[3] = m.north; }
+  if (mapFile) mapFile.close();
+
+  tell("Joining " + mp::plain(ssid.data(), ssid.size()));
+  WiFi.mode(WIFI_STA);
+  WiFi.begin(ssid.c_str(), pass.c_str());
+  for (const uint32_t t = millis(); WiFi.status() != WL_CONNECTED; delay(50)) {
+    if (buttonTapped()) { tell("Cancelled"); return; }
+    if (millis() - t > 30000) { tell("Could not join. Check the name and password,"); tell("and that it is a 2.4 GHz network."); return; }
+  }
+  configTime(0, 0, "pool.ntp.org", "time.google.com");  // certificates need the date
+  for (const uint32_t t = millis(); time(nullptr) < 1700000000; delay(50)) {
+    if (buttonTapped()) { tell("Cancelled"); return; }
+    if (millis() - t > 20000) { tell("Joined, but could not get the time"); return; }
+  }
+  tell("Asking WDGWars");
+  Sink all;
+  char path[140];
+  snprintf(path, sizeof(path), "/api/member-territories?compact=1&slim=1&zoom=8&bbox=%.2f,%.2f,%.2f,%.2f", box[0], box[1], box[2], box[3]);
+  const int code = get(path, key, all);
+  Serial.printf("WDGWars answered %d, %u bytes\n", code, (unsigned)all.data.size());
+  if (all.stop) { tell("Cancelled"); return; }
+  if (code != 200) {
+    tell(code == 401 || code == 403 ? std::string("WDGWars refused the key") : code == 429 ? std::string("WDGWars says wait. Try again later")
+         : code <= 0 ? std::string("No full answer from WDGWars. Try again") : "WDGWars answered with error " + std::to_string(code));
+    return;
+  }
+  static mp::Turf t;
+  if (const char* wrong = t.parse(all.data.data(), all.data.size())) { tell(wrong); return; }
+  if (t.empty()) { tell("No team holds anything here. Kept the old data."); return; }
+  Sink me;  // which team is yours? Not knowing is fine.
+  if (get("/api/me", key, me) == 200) {
+    mp::Json j(me.data.data(), me.data.size());
+    j.object([&](const std::string& k) { if (k == "gang_id") t.mine = (uint32_t)std::max(0.0, j.number()); else j.skip(); });
+  }
+  static const char* TEMP = "/biscuit/territory.tmp";
+  const std::string bytes = t.save();
+  f = SD.open(TEMP, FILE_WRITE);
+  bool ok = f && f.write((const uint8_t*)bytes.data(), bytes.size()) == bytes.size();
+  if (f) f.close();
+  if (ok) { SD.remove(TURF); ok = SD.rename(TEMP, TURF); }
+  if (!ok) { tell("Could not save it on the card"); return; }
+  char n[16];
+  tell(std::string("Saved ") + ui::count(n, t.cells.size()) + " squares held by " + std::to_string(t.teams.size()) + " teams");
+  if (t.mine) {
+    size_t own = 0;
+    for (const auto& c : t.cells) own += t.teams[c.team].id == t.mine;
+    tell(std::string("Your team holds ") + ui::count(n, own) + " of them");
+  }
+  prefs.putBool("turf", true);
+}
+
 static void tapPage(int x, int y) {
   int hit = -1;
-  for (int i = 0; i < 6; ++i) if (ui::row(i).has(x, y) && y >= ui::row(i).y && y < ui::row(i).y + ui::row(i).h) hit = i;
+  for (int i = 0; i < 8; ++i) if (ui::row(i).has(x, y) && y >= ui::row(i).y && y < ui::row(i).y + ui::row(i).h) hit = i;
   if (hit < 0) return;
   if (page == PAIR_PAGE) {
     if (hit < (int)choices.size()) {
@@ -626,7 +811,13 @@ static void tapPage(int x, int y) {
     theme = !theme;
     xSemaphoreGive(slotLock);
     prefs.putInt("theme", theme);
-  } else if (hit == 4 && !driving) {
+  } else if (hit == 4) {
+    xSemaphoreTake(slotLock, portMAX_DELAY);
+    turfOn = !turfOn;
+    xSemaphoreGive(slotLock);
+    prefs.putBool("turf", turfOn);
+  } else if (hit == 5 && !driving) goOnline();
+  else if (hit == 6 && !driving) {
     const esp_partition_t* p = otherApp();
     if (p && esp_ota_set_boot_partition(p) == ESP_OK) {  // checks the whole app first
       savePlace();
@@ -635,7 +826,7 @@ static void tapPage(int x, int y) {
     }
     say("SquachWatch was not found");
     page = MAP_PAGE;
-  } else if (hit == 5) page = MAP_PAGE;
+  } else if (hit == 7) page = MAP_PAGE;
 }
 
 static void tap(int x, int y) {
@@ -653,6 +844,11 @@ static void tap(int x, int y) {
   else if (ui::ZOOM_IN.has(x, y)) setZoom(view.zoom + 1);
   else if (ui::ZOOM_OUT.has(x, y)) setZoom(view.zoom - 1);
   else if (!follow && ui::CENTER.has(x, y)) follow = true;
+  else {  // who holds the ground under the finger?
+    picked.x = view.at.x + (uint32_t)((int32_t)(x - ui::MAP_W / 2) * (1 << mp::shift(view.zoom)));
+    picked.y = view.at.y + (uint32_t)((int32_t)(y - ui::H / 2) * (1 << mp::shift(view.zoom)));
+    pickedUntil = t + 8000;
+  }
   mapChanged = true;
 }
 
@@ -729,6 +925,7 @@ void setup() {
   for (Slot& s : slots) if ((s.px = (uint16_t*)ps_malloc(mp::BLOCK * mp::BLOCK * 2))) ++slotCount; else break;
 
   autoStart = prefs.getBool("auto", false);
+  turfOn = prefs.getBool("turf", true);
   theme = prefs.getInt("theme", 0) & 1;
   target = prefs.getULong64("bridge", 0);
   targetType = prefs.getUChar("type", 0);
@@ -739,6 +936,17 @@ void setup() {
   lgfx::i2c::bitOn(I2C, EXP2, EXP_OUT, WLAN_POWER, 100000);
   const uint32_t powered = millis();
   mountSd();
+  if (prefs.getBool("online", false)) {
+    prefs.putBool("online", false);  // once only, whatever happens
+    while (millis() - powered < 1500) delay(10);
+    fetchTurf();
+    WiFi.disconnect(true);
+    ui::online(mapCanvas, report, true);
+    show(mapCanvas, 0);
+    while (!buttonTapped()) delay(20);
+    SD.end();
+    ESP.restart();
+  }
   ui::side(sideCanvas, state());
   show(sideCanvas, ui::MAP_W);
   while (millis() - powered < 1500) delay(10);
@@ -765,12 +973,12 @@ void loop() {
   if (t - batteryAt > 500) { batteryAt = t; readBattery(); }
   if (follow && haveMe) view.at = me;
 
-  static char lastNote[64] = "";
+  static char lastNote[64] = "", lastTurf[64] = "";
   static bool lastFix = false;
   if (t - sideAt > 250) {
     sideAt = t;
     const ui::State s = state();
-    if (strcmp(lastNote, s.note) || lastFix != s.fix) { snprintf(lastNote, sizeof(lastNote), "%s", s.note); lastFix = s.fix; mapChanged = true; }
+    if (strcmp(lastNote, s.note) || strcmp(lastTurf, s.turf) || lastFix != s.fix) { memcpy(lastNote, s.note, sizeof(lastNote)); memcpy(lastTurf, s.turf, sizeof(lastTurf)); lastFix = s.fix; mapChanged = true; }
     if (page != MAP_PAGE) mapChanged = true;  // lists change by themselves
     ui::side(sideCanvas, s);
     show(sideCanvas, ui::MAP_W);

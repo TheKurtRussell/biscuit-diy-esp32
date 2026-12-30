@@ -23,6 +23,8 @@ struct State {
   bool charging = false;
   uint32_t wifi24 = 0, wifi5 = 0, ble = 0, saved = 0, seconds = 0;
   char note[64] = "";
+  char turf[64] = "";  // who holds the ground here, or empty
+  uint32_t turfColor = 0;
   char feed[6][34] = {};
   uint8_t feedType[6] = {};
 };
@@ -93,10 +95,10 @@ void map(S& c, const mp::Pixels& p, const View& v, const mp::Theme& t, Find find
   used.push_back({0, 0, MAP_W, 4});
   for (const Text& x : texts) {
     const mp::Label& l = *x.l;
-    const bool shield = l.kind == mp::Label::SHIELD;
+    const bool shield = l.kind == mp::Label::SHIELD, team = l.kind == mp::Label::TEAM;
     c.setFont(l.kind == mp::Label::CITY ? (const lgfx::v1::IFont*)&lgfx::v1::fonts::FreeSansBold12pt7b
-              : l.kind == mp::Label::TOWN || shield ? (const lgfx::v1::IFont*)&lgfx::v1::fonts::FreeSansBold9pt7b : &lgfx::v1::fonts::FreeSans9pt7b);
-    const int w = c.textWidth(l.text) + 10, h = c.fontHeight() + 4;
+              : l.kind == mp::Label::TOWN || shield || team ? (const lgfx::v1::IFont*)&lgfx::v1::fonts::FreeSansBold9pt7b : &lgfx::v1::fonts::FreeSans9pt7b);
+    const int w = c.textWidth(l.text) + (team ? 34 : 10), h = c.fontHeight() + 4;
     const Rect r = {x.x - w / 2, x.y - h / 2, w, h};
     if (r.x < 2 || r.y < 2 || r.x + w > MAP_W - 2 || r.y + h > H - 2) continue;
     bool hit = false;
@@ -107,6 +109,12 @@ void map(S& c, const mp::Pixels& p, const View& v, const mp::Theme& t, Find find
     if (shield) {
       c.fillRoundRect(r.x, r.y, w, h, 6, (uint32_t)0x274A86);
       c.setTextColor(0xFFFFFFu);
+    } else if (team) {  // a dark tag with the team's color
+      c.fillRoundRect(r.x, r.y, w, h, 6, (uint32_t)0x0C1014);
+      c.fillRoundRect(r.x + 6, r.y + 6, 12, h - 12, 3, l.color);
+      c.setTextColor(0xFFFFFFu);
+      c.drawString(l.text, x.x + 9, x.y);
+      continue;
     } else {
       c.setTextColor(t.halo);
       for (int k = 0; k < 4; ++k) c.drawString(l.text, x.x + (k < 2 ? (k ? 2 : -2) : 0), x.y + (k < 2 ? 0 : k == 2 ? 2 : -2));
@@ -145,9 +153,16 @@ void map(S& c, const mp::Pixels& p, const View& v, const mp::Theme& t, Find find
     c.fillRoundRect(170, 20, 620, 66, 12, CARD);
     text(c, "No map yet: copy map.pmtiles into the card's biscuit folder", 480, 53, &lgfx::v1::fonts::FreeSans12pt7b, WARN, lgfx::v1::textdatum_t::middle_center);
   }
+  if (s.turf[0]) {
+    c.setFont(&lgfx::v1::fonts::FreeSansBold12pt7b);
+    const int w = std::min(c.textWidth(s.turf) + 66, 640);
+    c.fillRoundRect(20, 20, w, 52, 12, CARD);
+    c.fillRoundRect(34, 34, 18, 24, 5, s.turfColor);
+    fitted(c, s.turf, 64, 46, w - 78, &lgfx::v1::fonts::FreeSansBold12pt7b, 0xFFFFFFu);
+  }
   if (s.note[0]) {
     c.setFont(&lgfx::v1::fonts::FreeSansBold12pt7b);
-    const int w = c.textWidth(s.note) + 44, y = s.mapFile ? 20 : 98;
+    const int w = c.textWidth(s.note) + 44, y = s.mapFile && !s.turf[0] ? 20 : 98;
     c.fillRoundRect((MAP_W - w) / 2, y, w, 52, 12, CARD);
     text(c, s.note, MAP_W / 2, y + 26, &lgfx::v1::fonts::FreeSansBold12pt7b, 0xFFFFFFu, lgfx::v1::textdatum_t::middle_center);
   }
@@ -200,17 +215,25 @@ template <class S> void side(S& c, const State& s) {
 }
 
 // A page of big rows over the map: the menu, or the bridges to pick from.
-inline Rect row(int i) { return {60, 120 + i * 94, MAP_W - 120, 82}; }
+inline Rect row(int i) { return {60, 100 + i * 72, MAP_W - 120, 64}; }
 template <class S> void page(S& c, const char* title, const std::vector<std::pair<std::string, std::string>>& rows, const char* foot) {
   c.fillScreen(BACK);
-  text(c, title, 60, 62, &lgfx::v1::fonts::FreeSansBold24pt7b, 0xFFFFFFu);
-  for (size_t i = 0; i < rows.size() && i < 6; ++i) {
+  text(c, title, 60, 52, &lgfx::v1::fonts::FreeSansBold24pt7b, 0xFFFFFFu);
+  for (size_t i = 0; i < rows.size() && i < 8; ++i) {
     const Rect r = row((int)i);
     c.fillRoundRect(r.x, r.y, r.w, r.h, 14, CARD);
     text(c, rows[i].first.c_str(), r.x + 28, r.y + r.h / 2, &lgfx::v1::fonts::FreeSansBold18pt7b, 0xFFFFFFu);
     text(c, rows[i].second.c_str(), r.x + r.w - 28, r.y + r.h / 2, &lgfx::v1::fonts::FreeSans18pt7b, DIM, lgfx::v1::textdatum_t::middle_right);
   }
-  text(c, foot, 60, 698, &lgfx::v1::fonts::FreeSans12pt7b, DIM);
+  text(c, foot, 60, 700, &lgfx::v1::fonts::FreeSans12pt7b, DIM);
+}
+
+// The page shown while online: what is happening, line by line.
+template <class S> void online(S& c, const std::vector<std::string>& lines, bool done) {
+  c.fillScreen(BACK);
+  text(c, "Team territory", 60, 62, &lgfx::v1::fonts::FreeSansBold24pt7b, 0xFFFFFFu);
+  for (size_t i = 0; i < lines.size() && i < 9; ++i) text(c, lines[i].c_str(), 60, 150 + (int)i * 46, &lgfx::v1::fonts::FreeSans18pt7b, i + 1 == lines.size() ? 0xFFFFFFu : DIM);
+  button(c, row(7), done ? "BACK TO THE MAP" : "CANCEL", BLUE);
 }
 
 }  // namespace ui

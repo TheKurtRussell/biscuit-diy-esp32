@@ -84,10 +84,11 @@ static const Theme NIGHT = {0x12161C, 0x173A57, 0x17291E, 0x1D242D, 0x3D4754, 0x
 static const Theme DAY = {0xF3F1EA, 0x9CC9E8, 0xCFE5C4, 0xE2DDD2, 0xFFFFFF, 0xFFE08A, 0xF2994A, 0xB8AEC4, 0xD5D9E0, 0xD8D8D4, 0x1A1F26, 0xFFFFFF, 0x3C4652};
 
 struct Label {
-  enum Kind : uint8_t { CITY, TOWN, AREA, SHIELD, ROAD, STREET };  // also the order they are placed in
+  enum Kind : uint8_t { CITY, TEAM, TOWN, AREA, SHIELD, ROAD, STREET };  // also the order they are placed in
   int16_t x, y;  // inside the block
   Kind kind;
   uint8_t rank;
+  uint32_t color = 0;  // teams only
   char text[38];
 };
 
